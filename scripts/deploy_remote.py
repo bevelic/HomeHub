@@ -166,7 +166,7 @@ def health(public_url, expected_version=None):
 
 def collector_health(attempts=24):
     # The collector has no host port; verify it through the portal's compose network.
-    check = "import urllib.request;urllib.request.urlopen('http://collector:9100/health',timeout=4)"
+    check = "import app; app.collector_request('/ready',timeout=4).close()"
     for attempt in range(attempts):
         try:
             run('docker', 'exec', 'homehub', 'python', '-c', check)
@@ -250,6 +250,8 @@ def deploy(stage, public_url, publish_existing=False):
     if len(re.findall(r'(?m)^    image:', contents['compose.yaml'].decode())) != 2:
         raise ValueError('compose.yaml must declare exactly the portal and collector services')
     for name, data in contents.items(): atomic(source / name, data, public=True)
+    run('docker', 'compose', '--project-directory', str(ROOT), '-f', str(source / 'compose.yaml'),
+        'config', '--quiet')
     image = 'homehub-portal:' + m['version'] + '-' + m['revision']
     print('Preparing immutable image: ' + image, flush=True)
     # Never rebuild an existing immutable tag. A failed previous build is safely retried.

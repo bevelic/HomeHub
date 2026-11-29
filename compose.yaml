@@ -19,6 +19,7 @@ services:
       HOMEHUB_COOKIE_SECURE: ${HOMEHUB_COOKIE_SECURE:-true}
       HOMEHUB_ADMIN_USER: ${HOMEHUB_ADMIN_USER:-admin}
       HOMEHUB_DATA: /data
+      HOMEHUB_COLLECTOR_TOKEN: ${HOMEHUB_COLLECTOR_TOKEN:?Generate HOMEHUB_COLLECTOR_TOKEN in .env}
     volumes:
       - ./data:/data
     read_only: true
@@ -56,6 +57,7 @@ services:
     environment:
       # 缺省按服务 URL 直接探测；只有明确需要统一反代时才设置代理源。
       HOMEHUB_COLLECTOR_PROBE_VIA: ${HOMEHUB_COLLECTOR_PROBE_VIA:-}
+      HOMEHUB_COLLECTOR_TOKEN: ${HOMEHUB_COLLECTOR_TOKEN:?Generate HOMEHUB_COLLECTOR_TOKEN in .env}
     volumes:
       # /sys/fs/cgroup 的只读 bind mount 直接暴露宿主 cgroup 树（bind 在宿主侧
       # 解析路径，与容器自身的 cgroup namespace 无关），无需 cgroupns: host。

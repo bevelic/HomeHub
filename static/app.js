@@ -21,7 +21,10 @@
       }
     },
   };
-  const rememberedFavorites = store.get("favorites", []);
+  function guestFavorites() {
+    const saved = store.get("favorites", []);
+    return new Set(Array.isArray(saved) ? saved.map(String) : []);
+  }
   const state = {
     data: null,
     error: "",
@@ -29,9 +32,8 @@
     query: "",
     category: "",
     favoritesOnly: false,
-    favorites: new Set(
-      Array.isArray(rememberedFavorites) ? rememberedFavorites.map(String) : [],
-    ),
+    favorites: guestFavorites(),
+    sessionEpoch: 0,
     density: store.get("density", "grid"),
     adminTab: "links",
     addrFilter: new Set(
@@ -146,6 +148,7 @@
     }
   }
   async function api(path, options = {}) {
+    const sessionEpoch = state.sessionEpoch;
     const headers = new Headers(options.headers || {});
     if (options.body !== undefined && !(options.body instanceof File)) {
       headers.set("Content-Type", "application/json");
@@ -165,24 +168,56 @@
       data = {};
     }
     if (!response.ok) {
-      if (response.status === 401 && path !== "/api/login") {
-        if (state.data) {
-          state.data.authenticated = false;
-          state.data.csrf = null;
-          state.data.links = state.data.links.filter(
-            (link) => link.visibility !== "private",
-          );
-        }
-        if (state.route === "/admin") render();
+      if (response.status === 401 && path !== "/api/login" &&
+          sessionEpoch === state.sessionEpoch && state.data?.authenticated) {
+        clearSession();
+        render();
+        refresh().catch(() => {});
       }
       throw new Error(
         data.error || `请求失败（${response.status}），请稍后重试。`,
       );
     }
+    if (path.startsWith("/api/metrics/") &&
+        (!state.data?.authenticated || sessionEpoch !== state.sessionEpoch)) {
+      throw new Error("请重新登录后查看观测数据");
+    }
     return data;
   }
+  function clearSession() {
+    state.sessionEpoch++;
+    state.data.authenticated = false;
+    state.data.csrf = null;
+    state.data.me = null;
+    state.data.username = null;
+    state.data.links = state.data.links.filter((link) => link.visibility !== "private");
+    const visible = new Set(state.data.links.map((link) => link.category_id));
+    state.data.categories = state.data.categories.filter((category) => visible.has(category.id));
+    state.favorites = guestFavorites();
+    clearOrbitTimers();
+    clearFleetTimers();
+    orbitState.snap = orbitState.hist = null;
+    orbitState.devices = [];
+    orbitState.detail = null;
+    orbitState.refs = {};
+    vpsState.snaps = {};
+    vpsState.ships = [];
+    vpsState.hist = vpsState.drefs = null;
+    vpsState.refs = {};
+    forgetObservationSelection();
+    if (dialog.open) dialog.close();
+  }
+  function forgetObservationSelection() {
+    if (orbitState.device) store.set("orbitDevice", "");
+    if (vpsState.selected) store.set("vpsSelected", "");
+    orbitState.device = vpsState.selected = "";
+  }
   async function refresh(renderAfter = true) {
+    const epoch = state.sessionEpoch;
     const data = await api("/api/data");
+    if (epoch !== state.sessionEpoch) return;
+    if (state.data?.authenticated && !data.authenticated) clearSession();
+    if (!data.authenticated) forgetObservationSelection();
     state.data = {
       ...data,
       settings: data.settings || {},
@@ -190,12 +225,9 @@
       links: Array.isArray(data.links) ? data.links : [],
     };
     state.error = "";
-    if (data.authenticated && Array.isArray(data.favorites)) {
-      state.favorites = new Set(data.favorites.map(String));
-      store.set("favorites", [...state.favorites]);
-    } else if (!data.authenticated && !state.data) {
-      // First anonymous load keeps browser-local favorites.
-    }
+    state.favorites = data.authenticated
+      ? new Set((data.favorites || []).map(String))
+      : guestFavorites();
     const prefs = data.me?.prefs;
     if (data.authenticated && prefs) {
       if (Number.isFinite(prefs.volume)) {
@@ -489,7 +521,9 @@
       async () => {
         const id = String(link.id);
         const saved = !state.favorites.has(id);
-        if (state.data.authenticated) {
+        const authenticated = state.data.authenticated;
+        const epoch = state.sessionEpoch;
+        if (authenticated) {
           try {
             await api("/api/favorites", {
               method: "PUT",
@@ -500,9 +534,10 @@
             return;
           }
         }
+        if (epoch !== state.sessionEpoch) return;
         if (saved) state.favorites.add(id);
         else state.favorites.delete(id);
-        store.set("favorites", [...state.favorites]);
+        if (!authenticated) store.set("favorites", [...state.favorites]);
         favorite.textContent = saved ? "★" : "☆";
         favorite.classList.toggle("saved", saved);
         favorite.setAttribute("aria-pressed", String(saved));
@@ -841,7 +876,10 @@
     }
     if (state.route === "/admin") admin();
     else if (state.route === "/nav") navigation();
-    else if (state.route === "/monitor") orbit();
+    else if (!state.data.authenticated && ["/monitor", "/vps"].includes(state.route)) {
+      main.className = "admin-page";
+      login(state.route === "/monitor" ? "星轨观测" : "星港舰队");
+    } else if (state.route === "/monitor") orbit();
     else if (state.route === "/vps") fleet();
     else portal();
   }
@@ -1033,12 +1071,23 @@
       }
     });
   }
-  function login() {
+  function login(section = "") {
+    const origin = safeUrl(state.data.loginOrigin);
+    if (origin && new URL(origin).origin !== location.origin) {
+      const panel = el("div", "login-panel login-redirect");
+      panel.append(
+        el("h1", "", section || "管理 Homehub"),
+        el("p", "", "当前是分享入口，请使用正式入口登录。"),
+        internal("前往正式入口", new URL(state.route, origin).href, "button primary"),
+      );
+      main.append(panel);
+      return;
+    }
     const form = el("form", "login-panel");
     form.append(
       el("div", "eyebrow", "YOUR PRIVATE SPACE"),
       el("h1", "", "欢迎回到 Homehub"),
-      el("p", "", "登录后管理服务，解锁你的私密空间。"),
+      el("p", "", section ? `登录后查看${section}。` : "登录后管理服务，解锁你的私密空间。"),
       field("用户名", "username", "", "text", {
         required: true,
         autocomplete: "username",
@@ -1054,16 +1103,13 @@
     submit.type = "submit";
     form.append(err, submit);
     bindForm(form, submit, async (data) => {
-      const result = await api("/api/login", {
+      await api("/api/login", {
         method: "POST",
         body: {
           username: data.get("username"),
           password: data.get("password"),
         },
       });
-      state.data.csrf = result.csrf;
-      state.data.authenticated = true;
-      state.data.username = result.username;
       await refresh();
       toast("欢迎回来");
     });
@@ -1089,7 +1135,9 @@
     const logout = button("退出登录", "button", async () => {
       try {
         await api("/api/logout", { method: "POST" });
+        clearSession();
         audio.pause();
+        render();
         await refresh();
         toast("已退出登录");
       } catch (error) {
@@ -2641,6 +2689,7 @@
   }
 
   async function switchDevice(name) {
+    const epoch = state.sessionEpoch;
     orbitState.device = name;
     store.set("orbitDevice", name);
     orbitState.snap = null;
@@ -2653,6 +2702,7 @@
     } catch {
       orbitState.snap = null;
     }
+    if (epoch !== state.sessionEpoch || state.route !== "/monitor") return;
     orbit();
     window.scrollTo({ top: 0, behavior: "instant" });
     orbitFetchSnapshot();
@@ -2716,6 +2766,7 @@
   }
 
   function orbit() {
+    if (!state.data.authenticated) return;
     main.className = "monitor-page";
     // switchDevice 与布局守卫会直接进入这里；render() 已清过一次，这里再清一次保证幂等。
     main.replaceChildren();
@@ -3810,6 +3861,7 @@
   }
 
   function fleet() {
+    if (!state.data.authenticated) return;
     main.className = "monitor-page";
     main.replaceChildren();
     clearOrbitTimers();

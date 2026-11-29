@@ -252,7 +252,7 @@ class ProberTests(unittest.TestCase):
         class Stub(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 body = b'hello'
-                self.send_response(200)
+                self.send_response({'/missing': 404, '/private': 401}.get(self.path, 200))
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -268,12 +268,23 @@ class ProberTests(unittest.TestCase):
             self.assertTrue(result['ok'])
             self.assertEqual(result['code'], 200)
             self.assertGreaterEqual(result['ms'], 0)
+            for endpoint, code, reachable in (('/missing',404,False),('/private',401,True)):
+                result = self.prober.probe_once(f'http://127.0.0.1:{port}{endpoint}')
+                self.assertEqual((result['code'], result['ok']), (code, reachable))
             down = self.prober.probe_once('http://127.0.0.1:1/nope')
             self.assertFalse(down['ok'])
             self.assertIsNone(down['code'])
         finally:
             server.shutdown()
             server.server_close()
+
+
+    def test_probe_handles_bracketed_ipv6_and_invalid_ports(self):
+        with patch.object(collector, 'PROBE_VIA', ''), patch.object(http.client, 'HTTPConnection') as connect:
+            connect.return_value.getresponse.return_value.status = 200
+            self.assertTrue(self.prober.probe_once('http://[::1]:8080/health')['ok'])
+            connect.assert_called_once_with('::1', port=8080, timeout=collector.PROBE_TIMEOUT)
+            self.assertFalse(self.prober.probe_once('http://[::1]:99999/health')['ok'])
 
     def test_probe_via_keeps_host_header(self):
         seen = {}
@@ -557,6 +568,9 @@ class CollectorApiTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        previous = collector.COLLECTOR_TOKEN
+        self.addCleanup(setattr, collector, 'COLLECTOR_TOKEN', previous)
+        collector.COLLECTOR_TOKEN = 'test-token'
         self.db = Path(self.tmp.name) / 'm.db'
         collector.STORE = collector.Store(self.db)
         collector.SAMPLER = collector.Sampler('altair')
@@ -572,15 +586,29 @@ class CollectorApiTests(unittest.TestCase):
         self.server.server_close()
         self.tmp.cleanup()
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, token='test-token'):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
         headers = {'Content-Type': 'application/json'} if body is not None else {}
+        if token is not None:
+            headers['Authorization'] = 'Bearer ' + token
         connection.request(method, path, body=json.dumps(body).encode() if body is not None else None,
                            headers=headers)
         response = connection.getresponse()
         raw = response.read()
         connection.close()
         return response.status, json.loads(raw) if raw else {}
+
+    def test_observation_and_write_endpoints_require_portal_credential(self):
+        self.assertEqual(self.request('GET', '/health', token=None)[0], 200)
+        self.assertEqual(self.request('GET', '/ready')[0], 200)
+        for method,path in (('GET','/snapshot'),('HEAD','/history'),('PUT','/targets'),
+                            ('PUT','/vpses'),('POST','/vpses/test')):
+            with self.subTest(method=method,path=path):
+                body = {} if method in ('PUT','POST') else None
+                self.assertEqual(self.request(method,path,body,token=None)[0],401)
+                self.assertEqual(self.request(method,path,body,token='wrong')[0],401)
+        collector.COLLECTOR_TOKEN = ''
+        self.assertEqual(self.request('GET','/snapshot',token=None)[0],401)
 
     def test_health_snapshot_history_targets(self):
         status, body = self.request('GET', '/health')

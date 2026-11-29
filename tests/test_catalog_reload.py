@@ -173,6 +173,19 @@ class CatalogReloadTests(unittest.TestCase):
         self.assertTrue((Path(self.temp.name) / 'seed.json').is_file())
         self.assertEqual((Path(self.temp.name) / 'seed.json').stat().st_mode & 0o777, 0o600)
 
+        saved = Path(self.temp.name) / 'seed.json'
+        for invalid in (
+            overlay_document([[]]),
+            overlay_document([dict(document['links'][0], url='not a URL')]),
+            dict(document, categories=[{'id': 1, 'catalog_key': 'category:invalid'}]),
+            dict(document, settings={'musicAutoplay': 'no'}),
+        ):
+            with self.subTest(invalid=invalid):
+                status, result, _ = self.request('POST', '/api/catalog/seed', json.dumps(invalid).encode(), cookie, csrf, raw=True)
+                self.assertEqual(status, 400, result)
+                self.assertEqual(saved.read_bytes(), body)
+                self.assertIn('上传的服务', self.names(self.catalog()))
+
     def test_06_delete_overlay_keeps_services_and_falls_back(self):
         cookie, csrf = self.login()
         status, result, _ = self.request('DELETE', '/api/catalog/seed', cookie=cookie, csrf=csrf)

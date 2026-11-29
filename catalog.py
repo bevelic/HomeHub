@@ -34,18 +34,26 @@ def registry(c):
 def validate_seed(seed):
     if not isinstance(seed, dict) or not isinstance(seed.get('categories'), list) or not isinstance(seed.get('links'), list):
         raise ValueError('Catalog must contain categories and links')
+    if 'settings' in seed and not isinstance(seed['settings'], dict):
+        raise ValueError('Catalog settings must be an object')
     ids, keys, urls = set(), set(), set()
     if len(seed['categories']) > 100 or len(seed['links']) > 2000:
         raise ValueError('Catalog exceeds supported size')
     for item in seed['categories']:
-        if type(item.get('id')) is not int or item['id'] <= 0 or item['id'] in ids or not valid_key(item.get('catalog_key')) or item['catalog_key'] in keys:
+        if (not isinstance(item, dict) or type(item.get('id')) is not int or item['id'] <= 0
+                or item['id'] in ids or not valid_key(item.get('catalog_key'))
+                or item['catalog_key'] in keys or not isinstance(item.get('name'), str)):
             raise ValueError('Catalog category IDs/keys must be unique and valid')
         ids.add(item['id']); keys.add(item['catalog_key'])
     keys.clear()
     for item in seed['links']:
         # A link may address a category of the same document by numeric id, or any
         # category by durable key (used by external overlay documents).
-        placed = item.get('category_id') in ids or valid_key(item.get('category_key'))
+        if not isinstance(item, dict) or not isinstance(item.get('url'), str):
+            raise ValueError('Catalog links must be objects with a URL')
+        ident = item.get('category_id')
+        placed = (valid_key(item['category_key']) if 'category_key' in item else
+                  type(ident) is int and ident in ids)
         if not placed or not valid_key(item.get('catalog_key')) or item['catalog_key'] in keys or item.get('url') in urls:
             raise ValueError('Catalog links need valid categories and unique keys/URLs')
         if not isinstance(item.get('legacy_names', []), list) or any(not isinstance(x, str) for x in item.get('legacy_names', [])):
@@ -67,10 +75,10 @@ def merge(base, extra=None):
         for item in source['categories']:
             key = item['catalog_key']
             if key not in rows:
-                rows[key] = {'name': item['name'], 'rank': item['rank']}
+                rows[key] = {'name': item['name'], 'rank': item.get('rank', 0)}
                 order.append(key)
             elif override:
-                rows[key] = {'name': item['name'], 'rank': item['rank']}
+                rows[key] = {'name': item['name'], 'rank': item.get('rank', 0)}
     ids = {key: index + 1 for index, key in enumerate(order)}
     chosen, link_order = {}, []
     for source, override in ((base, False), (extra, True)):

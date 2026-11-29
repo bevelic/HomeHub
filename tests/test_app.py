@@ -77,6 +77,8 @@ class AppTests(unittest.TestCase):
         self.assertEqual(d['catalog']['hidden'],len(SEED['links'])-public_seed)
         self.assertTrue(any(x['name']=='Navidrome' for x in d['links']))
         self.assertIsNone(d['csrf'])
+        self.assertEqual(d['loginOrigin'], 'https://example.test:8443')
+        self.assertEqual(self.request('POST','/api/login',{'username':'admin','password':self.password},origin=None)[0],403)
         self.assertEqual(self.request('POST','/api/login',{'username':'错误用户名','password':self.password})[0],401)
         cookie,csrf=self.login()
         item={'category_id':d['categories'][0]['id'],'name':'Private Test','url':'https://private.example/','visibility':'private'}
@@ -94,6 +96,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.request('POST','/api/categories',{'name':'bad','rank':0})[0],401)
         self.assertEqual(self.request('POST','/api/categories',{'name':'bad','rank':0},cookie=cookie)[0],403)
         self.assertEqual(self.request('POST','/api/categories',{'name':'bad','rank':0},cookie=cookie,csrf='é')[0],403)
+        self.assertEqual(self.request('POST','/api/categories',{'name':'bad','rank':0},cookie=cookie,csrf=csrf,origin=None)[0],403)
         self.assertEqual(self.request('POST','/api/categories',{'name':'bad','rank':0},cookie=cookie,csrf=csrf,origin='https://evil.example')[0],403)
 
     def test_02_crud_and_validation(self):
@@ -123,6 +126,36 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.request('POST','/api/import',backup,cookie,csrf)[0],200)
         self.assertEqual(self.request('PUT','/api/settings',{'musicUrl':'javascript:bad'},cookie,csrf)[0],400)
         self.assertEqual(self.request('PUT','/api/settings',{'subtitle':'安全测试'},cookie,csrf)[0],200)
+
+    def test_034_import_preserves_only_identifiable_favorites(self):
+        cookie,csrf=self.login()
+        _,original,_=self.request('GET','/api/export',cookie=cookie)
+        cat=original['categories'][0]['id']
+        keyed=next(row for row in original['links'] if row.get('catalog_key'))
+        rows=[keyed]
+        for name,url in (('custom','https://custom.example.test/'),
+                         ('removed','https://removed.example.test/'),
+                         ('ambiguous','https://ambiguous.example.test/'),
+                         ('duplicate','https://ambiguous.example.test/')):
+            status,row,_=self.request('POST','/api/links',{'category_id':cat,'name':name,'url':url},cookie,csrf)
+            self.assertEqual(status,201,row)
+            rows.append(row)
+        for row in rows[:4]:
+            self.assertEqual(self.request('PUT','/api/favorites',{'linkId':row['id'],'on':True},cookie,csrf)[0],200)
+        _,backup,_=self.request('GET','/api/export',cookie=cookie)
+        for row in backup['links']:
+            if row.get('catalog_key') == keyed['catalog_key']:
+                row['url']='https://renamed.example.test/'
+        backup['links'] = [row for row in reversed(backup['links']) if row['name'] not in ('removed','duplicate')]
+        try:
+            self.assertEqual(self.request('POST','/api/import',backup,cookie,csrf)[0],200)
+            _,data,_=self.request('GET','/api/data',cookie=cookie)
+            self.assertEqual({row['url'] for row in data['links'] if row['id'] in data['favorites']},
+                             {'https://renamed.example.test/','https://custom.example.test/'})
+            for link_id in data['favorites']:
+                self.request('PUT','/api/favorites',{'linkId':link_id,'on':False},cookie,csrf)
+        finally:
+            self.assertEqual(self.request('POST','/api/import',original,cookie,csrf)[0],200)
 
     def test_035_large_and_empty_backup(self):
         cookie,csrf=self.login()
@@ -339,19 +372,21 @@ class AppTests(unittest.TestCase):
         status,body,headers=self.request('GET','/monitor')
         self.assertEqual(status,200)
         self.assertIn('text/html',headers.get('Content-Type',''))
-        # Metrics are LAN-public reads: no login required, collector errors stay 503.
-        status,body,_=self.request('GET','/api/metrics/snapshot')
-        self.assertEqual(status,503)
-        self.assertTrue(body['error'])
-        status,body,_=self.request('GET','/api/metrics/history?range=2h')
-        self.assertEqual(status,400)
-        status,body,_=self.request('GET','/api/metrics/history?range=24h')
-        self.assertEqual(status,503)
+        for path in ('/api/metrics/snapshot','/api/metrics/history?range=24h'):
+            self.assertEqual(self.request('GET',path)[0],401)
+            status,body,_=self.request('HEAD',path)
+            self.assertEqual((status,body),(401,b''))
+        cookie,_=self.login()
+        self.assertEqual(self.request('GET','/api/metrics/snapshot',cookie=cookie)[0],503)
+        self.assertEqual(self.request('GET','/api/metrics/history?range=2h',cookie=cookie)[0],400)
+        self.assertEqual(self.request('GET','/api/metrics/history?range=24h',cookie=cookie)[0],503)
 
     def test_92_metrics_proxy_passthrough(self):
         import http.server, threading
+        forwarded=[]
         class Stub(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                forwarded.append(self.headers.get('Authorization'))
                 payload={'sample':{'t':1},'containers':[]}
                 if self.path.startswith('/history'):
                     payload={'range':'24h','system':{'t':[1],'cpu':[2.0]}}
@@ -364,17 +399,23 @@ class AppTests(unittest.TestCase):
             def log_message(self,*args):pass
         server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Stub)
         threading.Thread(target=server.serve_forever,daemon=True).start()
-        old=self.app.COLLECTOR
+        old=self.app.COLLECTOR,self.app.COLLECTOR_TOKEN
         self.app.COLLECTOR=f'http://127.0.0.1:{server.server_address[1]}'
+        self.app.COLLECTOR_TOKEN='test-collector-credential'
         try:
-            status,body,_=self.request('GET','/api/metrics/snapshot')
+            self.assertEqual(self.request('GET','/api/metrics/snapshot')[0],401)
+            self.assertFalse(forwarded)
+            cookie,_=self.login()
+            status,body,headers=self.request('GET','/api/metrics/snapshot',cookie=cookie)
             self.assertEqual(status,200)
+            self.assertEqual(headers.get('Cache-Control'),'no-store')
             self.assertEqual(body['sample']['t'],1)
-            status,body,_=self.request('GET','/api/metrics/history?range=24h&container=web')
+            status,body,_=self.request('GET','/api/metrics/history?range=24h&container=web',cookie=cookie)
             self.assertEqual(status,200)
             self.assertEqual(body['system']['cpu'][0],2.0)
+            self.assertEqual(forwarded,['Bearer test-collector-credential']*2)
         finally:
-            self.app.COLLECTOR=old
+            self.app.COLLECTOR,self.app.COLLECTOR_TOKEN=old
             server.shutdown();server.server_close()
 
 class VpsApiTests(unittest.TestCase):

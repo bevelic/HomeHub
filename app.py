@@ -41,12 +41,29 @@ MAX_BACKUP = 32 * 1024 * 1024
 MAX_AUDIO = 25 * 1024 * 1024
 AUTH_LOCK = threading.Lock()
 ATTEMPTS = {}
-# Orbit collector on the compose-internal network; metrics are LAN-public data.
+# Orbit collector on the compose network; the portal requires a session for metrics.
 COLLECTOR = os.environ.get('HOMEHUB_COLLECTOR', 'http://collector:9100').rstrip('/')
+COLLECTOR_TOKEN = os.environ.get('HOMEHUB_COLLECTOR_TOKEN', '')
 COLLECTOR_RANGES = {'10m', '30m', '1h', '6h', '24h', '7d', '14d'}
 PROBE_SYNC = {'last_error': 0.0}
-# Internal compose-network calls must never honour ambient proxy variables.
-COLLECTOR_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+PROBE_WAKE = threading.Event()
+
+
+# Keep the collector credential off ambient proxies and redirect destinations.
+class NoCollectorRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+COLLECTOR_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoCollectorRedirect())
+
+
+def collector_request(path, data=None, method='GET', timeout=5):
+    headers = {'Authorization': 'Bearer ' + COLLECTOR_TOKEN} if COLLECTOR_TOKEN else {}
+    if data is not None:
+        headers['Content-Type'] = 'application/json'
+    request = urllib.request.Request(COLLECTOR + path, data=data, method=method, headers=headers)
+    return COLLECTOR_OPENER.open(request, timeout=timeout)
 
 class APIError(Exception):
     def __init__(self, status, message):
@@ -116,6 +133,9 @@ def link_fields(v, c):
     category_id = v.get('category_id')
     if isinstance(category_id, bool) or not isinstance(category_id, int) or not c.execute('SELECT 1 FROM categories WHERE id=?', (category_id,)).fetchone():
         raise APIError(400, '请选择有效分类')
+    return {'category_id': category_id, **link_values(v)}
+
+def link_values(v):
     visibility = v.get('visibility', 'private')
     if visibility not in ('public', 'private'):
         raise APIError(400, '可见性必须为 public 或 private')
@@ -125,7 +145,7 @@ def link_fields(v, c):
     pinned = v.get('pinned', False)
     if not isinstance(pinned, bool):
         raise APIError(400, '常用标记必须为布尔值')
-    return {'category_id':category_id, 'name':text(v.get('name', ''), '名称', 80, True),
+    return {'name':text(v.get('name', ''), '名称', 80, True),
             'url':url(v.get('url', '')), 'description':text(v.get('description', ''), '描述', 200),
             'icon':text(v.get('icon', 'link'), '图标', 40), 'visibility':visibility,
             'pinned':int(pinned), 'rank':rank(v.get('rank', 0)), 'aliases':text(v.get('aliases', ''), '搜索别名', 200),
@@ -167,7 +187,7 @@ def resolve_icon(value, missing_ok=False):
 
 
 CATALOG_SEED_LIMIT = 1024 * 1024
-CATALOG_LOCK = threading.Lock()
+CATALOG_LOCK = threading.RLock()
 CATALOG_WATCH = {'at': 0.0}
 
 
@@ -198,12 +218,29 @@ def load_catalog(base=None, overlay=None):
         if path is None:
             continue
         try:
-            document = json.loads(path.read_text(encoding='utf-8'))
+            with path.open('rb') as stream:
+                body = stream.read(CATALOG_SEED_LIMIT + 1)
+            if len(body) > CATALOG_SEED_LIMIT:
+                raise ValueError('目录超过 1 MiB')
+            document = json.loads(body.decode('utf-8'))
         except (UnicodeError, ValueError, OSError) as error:
             raise ValueError(f'{path.name} 不是有效的 JSON 目录：{error}') from error
         catalog.validate_seed(document)
         documents.append(document)
-    return catalog.merge(*documents)
+    return validate_catalog_fields(catalog.merge(*documents))
+
+
+def validate_catalog_fields(document):
+    """Reject malformed fields before touching the overlay or the database."""
+    try:
+        settings_fields(document['settings'], {})
+        for item in document['categories']:
+            item.update(category_fields(item))
+        for item in document['links']:
+            link_values(item)
+    except APIError as error:
+        raise ValueError(error.message) from error
+    return document
 
 
 def read_catalog_state():
@@ -245,8 +282,8 @@ def apply_catalog(force=False, publish_existing=False):
                    'source': str(overlay or base), 'overlay': bool(overlay),
                    'hash': hashlib.sha256(json.dumps(seed, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]}
         write_catalog_state(applied)
-        # New or renamed entries become probe targets; a stalled collector retries hourly.
-        push_probe_targets()
+        # New or renamed entries become probe targets; a stalled collector retries in a minute.
+        PROBE_WAKE.set()
         return {'ok': True, 'changed': True, 'summary': summary, 'state': applied}
 
 
@@ -283,26 +320,26 @@ def push_probe_targets(force=False):
         with db() as c:
             targets = probe_targets(c)
         payload = json.dumps({'targets': targets}).encode()
-        request = urllib.request.Request(COLLECTOR + '/targets', data=payload, method='PUT',
-                                         headers={'Content-Type': 'application/json'})
-        with COLLECTOR_OPENER.open(request, timeout=5) as response:
+        with collector_request('/targets', payload, 'PUT') as response:
             response.read()
         PROBE_SYNC['last_error'] = 0.0
+        return True
     except (urllib.error.URLError, OSError, ValueError, sqlite3.Error) as error:
         if force or time.monotonic() - PROBE_SYNC['last_error'] > 600:
             print('Probe target sync failed:', type(error).__name__, flush=True)
         PROBE_SYNC['last_error'] = time.monotonic()
+        return False
 
 
 def probe_sync_loop():
-    """Reconcile targets hourly so the collector never drifts from the catalog."""
+    """Reconcile hourly, sooner after a change or a failed request."""
     while True:
-        push_probe_targets()
-        time.sleep(3600)
+        PROBE_WAKE.clear()
+        PROBE_WAKE.wait(3600 if push_probe_targets() else 60)
 
 
 def collector_get(path, query=''):
-    """Proxy a read-only collector endpoint; no auth, metrics are LAN-public."""
+    """Proxy a read-only collector endpoint after the portal checks the session."""
     params = parse_qs(query) if query else {}
     device = params.get('device', [])
     suffix = ''
@@ -323,7 +360,7 @@ def collector_get(path, query=''):
         else:
             query = '?x=1' + suffix if suffix else ''
     try:
-        with COLLECTOR_OPENER.open(COLLECTOR + path + query, timeout=10) as response:
+        with collector_request(path + query, timeout=10) as response:
             return response.read()
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError):
         raise APIError(503, '观测站暂时离线，采集器尚未就绪，请稍后刷新')
@@ -352,7 +389,32 @@ def validate_overlay(document):
     catalog.validate_seed(document)
     base, _ = catalog_files()
     bundled = json.loads(base.read_text(encoding='utf-8'))
-    return catalog.merge(bundled, document)
+    return validate_catalog_fields(catalog.merge(bundled, document))
+
+
+def unique_urls(c):
+    return {row['url']: row['id'] for row in c.execute(
+        'SELECT url, MIN(id) AS id FROM links GROUP BY url HAVING COUNT(*)=1')}
+
+
+def restore_navigation_favorites(c, previous, old_urls):
+    """Restore live account favorites when the same service survives an import."""
+    if not previous:
+        return
+    keys = {row['catalog_key']: row['id'] for row in c.execute(
+        'SELECT id,catalog_key FROM links WHERE catalog_key IS NOT NULL')}
+    urls = unique_urls(c)
+    for row in previous:
+        key = row['catalog_key']
+        if key:
+            new_id = keys.get(key)
+        elif old_urls.get(row['url']) == row['id']:
+            new_id = urls.get(row['url'])
+        else:
+            continue
+        if new_id is not None:
+            c.execute('INSERT OR IGNORE INTO favorites(account_id,link_id) VALUES(?,?)',
+                      (row['account_id'], new_id))
 
 
 def store_overlay(body):
@@ -498,9 +560,7 @@ def push_vpses(force=False):
             {'id': r['id'], 'name': r['name'], 'host': r['host'], 'port': r['port'],
              'username': r['username'], 'interval': r['interval'], 'enabled': bool(r['enabled']),
              'role': r['note'], 'privateKey': r['private_key']} for r in rows]}).encode()
-        request = urllib.request.Request(COLLECTOR + '/vpses', data=payload, method='PUT',
-                                         headers={'Content-Type': 'application/json'})
-        with COLLECTOR_OPENER.open(request, timeout=5) as response:
+        with collector_request('/vpses', payload, 'PUT') as response:
             response.read()
         VPS_SYNC['last_error'] = 0.0
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError, sqlite3.Error) as error:
@@ -538,10 +598,8 @@ def generate_vps_keypair():
 def collector_vps_test(payload):
     """Proxy an identity probe to the collector; returns (status, body)."""
     body = json.dumps(payload).encode()
-    request = urllib.request.Request(COLLECTOR + '/vpses/test', data=body, method='POST',
-                                     headers={'Content-Type': 'application/json'})
     try:
-        with COLLECTOR_OPENER.open(request, timeout=30) as response:
+        with collector_request('/vpses/test', body, 'POST', timeout=30) as response:
             return 200, json.loads(response.read())
     except urllib.error.HTTPError as error:
         try:
@@ -702,7 +760,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def origin_check(self):
         origin = self.headers.get('Origin')
-        if origin and origin != ORIGIN:
+        if origin != ORIGIN:
             raise APIError(403, '请求来源不允许')
         if self.headers.get('Sec-Fetch-Site') == 'cross-site':
             raise APIError(403, '不允许跨站请求')
@@ -744,6 +802,7 @@ class Handler(BaseHTTPRequestHandler):
                 settings['musicAutoplay'] = bool(p['music_autoplay'])
         favorites = [r['link_id'] for r in c.execute('SELECT link_id FROM favorites WHERE account_id=?', (s['account_id'],))] if s else []
         return {'authenticated':bool(s), 'csrf':s['csrf'] if s else None,
+                'loginOrigin':ORIGIN,
                 'username':me['displayName'] if me else None,
                 'me':me, 'favorites':favorites,
                 'settings':settings,
@@ -804,17 +863,17 @@ class Handler(BaseHTTPRequestHandler):
             self.require_auth(c)
             return self.reply(200, catalog_status())
         if path == '/api/health' and method in ('GET','HEAD'):
-            c.execute('SELECT 1')
+            if not c.execute('SELECT 1 FROM settings WHERE id=1').fetchone():
+                return self.reply(503, {'ok':False, 'version':VERSION})
             return self.reply(200, {'ok':True, 'version':VERSION})
         if path == '/api/vpses' and method in ('GET','HEAD'):
             # Connection details and key material are owner-only; login required.
             self.require_auth(c)
             return self.reply(200, {'vpses': [vps_row_out(r) for r in
                                               c.execute('SELECT * FROM vpses ORDER BY id')]})
-        if path == '/api/metrics/snapshot' and method in ('GET','HEAD'):
-            return self.reply_bytes(200, collector_get('/snapshot', urlsplit(self.path).query))
-        if path == '/api/metrics/history' and method in ('GET','HEAD'):
-            return self.reply_bytes(200, collector_get('/history', urlsplit(self.path).query))
+        if path in ('/api/metrics/snapshot', '/api/metrics/history') and method in ('GET','HEAD'):
+            self.require_auth(c)
+            return self.reply_bytes(200, collector_get(path.removeprefix('/api/metrics'), urlsplit(self.path).query))
         if path == '/api/login' and method == 'POST':
             self.origin_check()
             v = self.body()
@@ -855,19 +914,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {'ok':True, 'summary':result.get('summary'), 'status':catalog_status()})
         if path == '/api/catalog/seed' and method == 'POST':
             body = self.body(CATALOG_SEED_LIMIT, raw=True)
-            try:
-                document = json.loads(body.decode('utf-8'))
-                validate_overlay(document)
-            except (UnicodeError, ValueError) as error:
-                raise APIError(400, f'目录数据无效：{error}')
-            store_overlay(body)
-            result = apply_catalog(force=True)
+            with CATALOG_LOCK:
+                try:
+                    document = json.loads(body.decode('utf-8'))
+                    validate_overlay(document)
+                except (UnicodeError, ValueError) as error:
+                    raise APIError(400, f'目录数据无效：{error}')
+                store_overlay(body)
+                result = apply_catalog(force=True)
             if not result.get('ok'):
                 raise APIError(400, result.get('error') or '目录数据无效')
             return self.reply(200, {'ok':True, 'summary':result.get('summary'), 'status':catalog_status()})
         if path == '/api/catalog/seed' and method == 'DELETE':
-            remove_overlay()
-            result = apply_catalog(force=True)
+            with CATALOG_LOCK:
+                remove_overlay()
+                result = apply_catalog(force=True)
             if not result.get('ok'):
                 raise APIError(400, result.get('error') or '目录数据无效')
             return self.reply(200, {'ok':True, 'summary':result.get('summary'), 'status':catalog_status()})
@@ -1021,12 +1082,17 @@ class Handler(BaseHTTPRequestHandler):
                 for record in records:
                     if not isinstance(record,dict) or record.get('kind') not in ('category','link') or not catalog.valid_key(record.get('key')):
                         raise APIError(400,'目录历史格式不正确')
+            c.execute('BEGIN IMMEDIATE')
+            previous_favorites=c.execute(
+                'SELECT favorites.account_id,links.id,links.catalog_key,links.url FROM favorites '
+                'JOIN links ON links.id=favorites.link_id').fetchall()
+            old_urls=unique_urls(c) if previous_favorites else {}
             old=json.loads(c.execute('SELECT data FROM settings').fetchone()[0])
             # Imports restore the source backup's behavior: pre-autoplay backups
             # default false, unlike legacy PUT requests which preserve live values.
             newsettings=settings_fields(v.get('settings',{}),dict(old,musicAutoplay=False))
             # Transaction rolls back in handle_request if any entry fails validation.
-            c.execute('DELETE FROM links');c.execute('DELETE FROM categories');c.execute('DELETE FROM favorites')
+            c.execute('DELETE FROM links');c.execute('DELETE FROM categories')
             if records is not None:
                 c.execute('DELETE FROM catalog_registry')
                 for record in records:catalog.remember(c,record['kind'],record['key'])
@@ -1048,7 +1114,9 @@ class Handler(BaseHTTPRequestHandler):
                 if key is not None:
                     link_keys.add(key);catalog.remember(c,'link',key)
                 c.execute('INSERT INTO links('+','.join(clean)+') VALUES('+','.join('?' for _ in clean)+')',tuple(clean.values()))
+            restore_navigation_favorites(c, previous_favorites, old_urls)
             c.execute('UPDATE settings SET data=? WHERE id=1',(json.dumps(newsettings,ensure_ascii=False),));c.commit()
+            PROBE_WAKE.set()
             return self.reply(200,{'ok':True,'missingIcons':missing_icons})
         if path == '/api/vpses/keygen' and method == 'POST':
             # Drain the request body: an unread body would poison the next
@@ -1147,7 +1215,9 @@ class Handler(BaseHTTPRequestHandler):
             cur=c.execute(f'INSERT INTO {table}('+','.join(clean)+') VALUES('+','.join('?' for _ in clean)+')',tuple(clean.values()))
             if table=='links' and 'iconUrl' in v:
                 c.execute('UPDATE links SET icon_url=? WHERE id=?',(resolve_icon(v['iconUrl']),cur.lastrowid))
-            c.commit();return self.reply(201,{'ok':True,'id':cur.lastrowid})
+            c.commit()
+            if table=='links': PROBE_WAKE.set()
+            return self.reply(201,{'ok':True,'id':cur.lastrowid})
         if ident is None or not c.execute(f'SELECT 1 FROM {table} WHERE id=?',(int(ident),)).fetchone():
             raise APIError(404,'入口或分类不存在')
         if method=='PUT':
@@ -1164,7 +1234,9 @@ class Handler(BaseHTTPRequestHandler):
             c.execute(f'DELETE FROM {table} WHERE id=?',(int(ident),))
         else:
             raise APIError(405,'不支持此操作')
-        c.commit();return self.reply(200,{'ok':True})
+        c.commit()
+        if table=='links': PROBE_WAKE.set()
+        return self.reply(200,{'ok':True})
 
     def static(self,path):
         if path in ('/','/nav','/admin','/monitor','/vps','/nav/','/admin/','/monitor/','/vps/'):

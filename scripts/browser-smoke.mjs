@@ -769,14 +769,36 @@ async function main() {
       "none",
     );
     report.checks.push("reduced-motion disables aurora animation");
-    await navigate("/admin", "!!document.querySelector('.login-panel')");
-    assert.equal(
-      await evaluate("!!document.querySelector('.admin-panel')"),
-      false,
-    );
-    assert.equal(
-      await evaluate("document.documentElement.scrollWidth>innerWidth"),
-      false,
+    for (const route of ["/admin", "/monitor", "/vps"]) {
+      await navigate(route, "!!document.querySelector('.login-panel')");
+      assert.equal(
+        await evaluate("!!document.querySelector('.admin-panel')"),
+        false,
+      );
+      assert.equal(
+        await evaluate("document.documentElement.scrollWidth>innerWidth"),
+        false,
+      );
+      const login = await evaluate(`({
+        hasPassword: !!document.querySelector('.login-panel input[type=password]'),
+        href: document.querySelector('.login-redirect a')?.href ?? null
+      })`);
+      const formal = new URL(data.loginOrigin);
+      assert.deepEqual(
+        login,
+        formal.origin === args.origin
+          ? { hasPassword: true, href: null }
+          : { hasPassword: false, href: new URL(route, formal).href },
+        `Expected login behavior at ${route}`,
+      );
+      assert.ok(
+        responses.some((r) => r.url === args.origin + route && r.status === 200),
+        `Direct ${route} HTTP 200`,
+      );
+    }
+    assert.ok(
+      [...requests.values()].every((request) => !new URL(request.url).pathname.startsWith("/api/metrics/")),
+      "Guest views do not request sensitive observations",
     );
     const authAfter = await evaluate(
       "fetch('/api/data').then(r=>r.json()).then(d=>({authenticated:d.authenticated,csrf:d.csrf}))",
@@ -801,15 +823,8 @@ async function main() {
       ),
       "Direct /nav HTTP 200",
     );
-    assert.ok(
-      responses.some(
-        (response) =>
-          response.url === args.origin + "/admin" && response.status === 200,
-      ),
-      "Direct /admin HTTP 200",
-    );
     report.checks.push(
-      "direct /nav and /admin, login-only public manager, no auth and GET-only network",
+      "direct /nav, login gates on /admin, /monitor, /vps, no guest observations and GET-only network",
     );
     assert.deepEqual(
       report.networkFailures,

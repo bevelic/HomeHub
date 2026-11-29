@@ -5,12 +5,14 @@ Runs beside the portal as the `collector` compose service. Host counters come
 from /proc, a bind-mounted /sys and read-only volume mounts; container metrics
 come from the local Docker socket with one-shot reads. A small SQLite store
 keeps 1-minute rollups for dashboard history. The HTTP port is only reachable
-on the compose-internal network; the portal proxies and authenticates nothing
-here because the metrics themselves are public inside the LAN.
+on the compose-internal network; metrics and operations require the portal's
+shared credential.
 """
 from collections import deque
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -32,6 +34,7 @@ SYS = Path(os.environ.get('HOMEHUB_COLLECTOR_SYS', '/host/sys'))
 ROOTFS = Path(os.environ.get('HOMEHUB_COLLECTOR_ROOTFS', '/host/root'))
 DOCKER_SOCK = os.environ.get('HOMEHUB_COLLECTOR_DOCKER', '/var/run/docker.sock')
 DB_PATH = Path(os.environ.get('HOMEHUB_COLLECTOR_DB', '/data/collector/metrics.db'))
+COLLECTOR_TOKEN = os.environ.get('HOMEHUB_COLLECTOR_TOKEN', '')
 BIND_PORT = int(os.environ.get('HOMEHUB_COLLECTOR_PORT', '9100'))
 INTERVAL = max(2, int(os.environ.get('HOMEHUB_COLLECTOR_INTERVAL', '5')))
 PROBE_INTERVAL = max(10, int(os.environ.get('HOMEHUB_COLLECTOR_PROBE_INTERVAL', '60')))
@@ -429,8 +432,12 @@ class DockerConnection(http.client.HTTPConnection):
 
     def connect(self):
         raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        raw.settimeout(self.timeout)
-        raw.connect(self.sock_path)
+        try:
+            raw.settimeout(self.timeout)
+            raw.connect(self.sock_path)
+        except OSError:
+            raw.close()
+            raise
         self.sock = raw
 
 
@@ -501,13 +508,18 @@ def cpu_percent(now, before, online, elapsed):
 
 # ---- SQLite store ----------------------------------------------------------------
 
+@contextmanager
 def connect(path=None):
     path = Path(path or DB_PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path, timeout=30)
-    connection.execute('PRAGMA journal_mode=WAL')
-    connection.execute('PRAGMA synchronous=NORMAL')
-    return connection
+    try:
+        connection.execute('PRAGMA journal_mode=WAL')
+        connection.execute('PRAGMA synchronous=NORMAL')
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 class Store:
@@ -778,23 +790,17 @@ class Prober:
 
     @staticmethod
     def probe_once(url):
-        parts = urllib.parse.urlsplit(url)
-        host = parts.hostname or ''
-        origin = urllib.parse.urlsplit(PROBE_VIA) if PROBE_VIA else None
-        via = bool(origin and origin.hostname) and not PRIVATE_HOST.match(host)
-        if via:
-            target_host, target_port, prefix = origin.hostname, origin.port, origin.scheme
-        else:
-            target_host, _, port_text = parts.netloc.partition(':')
-            target_port = int(port_text) if port_text.isdigit() else None
-            prefix = parts.scheme
-        path = (parts.path or '/') + (f'?{parts.query}' if parts.query else '')
-        headers = {}
-        if via:
-            headers['Host'] = parts.netloc
         started = time.monotonic()
         code = None
         try:
+            parts = urllib.parse.urlsplit(url)
+            host = parts.hostname or ''
+            origin = urllib.parse.urlsplit(PROBE_VIA) if PROBE_VIA else None
+            via = bool(origin and origin.hostname) and not PRIVATE_HOST.match(host)
+            target = origin if via else parts
+            target_host, target_port, prefix = target.hostname, target.port, target.scheme
+            path = (parts.path or '/') + (f'?{parts.query}' if parts.query else '')
+            headers = {'Host': parts.netloc} if via else {}
             if prefix == 'https':
                 context = ssl.create_default_context()
                 context.check_hostname = False
@@ -809,7 +815,8 @@ class Prober:
                 response.read(512)
             finally:
                 connection.close()
-            ok = code < 500
+            # Redirects and sign-in gates are reachable; a missing route is not.
+            ok = 200 <= code < 400 or code in (401, 403)
         except (OSError, http.client.HTTPException, ValueError):
             ok, code = False, None
         return {'ok': ok, 'code': code, 'ms': round((time.monotonic() - started) * 1000)}
@@ -1763,9 +1770,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.connection.settimeout(20)
             path = urllib.parse.urlsplit(self.path).path
-            if path == '/health':
+            read = self.command in ('GET', 'HEAD')
+            if path == '/health' and read:
                 return self.reply(200, {'ok': True, 'version': VERSION, 'uptime': SAMPLER.uptime()})
-            if path == '/snapshot':
+            credential = self.headers.get('Authorization', '').encode('utf-8')
+            if not COLLECTOR_TOKEN or not hmac.compare_digest(credential, ('Bearer ' + COLLECTOR_TOKEN).encode('utf-8')):
+                self.close_connection = True
+                return self.reply(401, {'error': 'collector authentication required'})
+            if path == '/ready' and read:
+                return self.reply(200, {'ok': True})
+            if path == '/snapshot' and read:
                 query = urllib.parse.urlsplit(self.path).query
                 params = urllib.parse.parse_qs(query)
                 name = (params.get('device', [''])[0] or '')[:40]
@@ -1788,7 +1802,7 @@ class Handler(BaseHTTPRequestHandler):
                                         'interval': device['interval'], 'devices': DEVICES.meta(),
                                         'device': {'name': device['name'], 'kind': device['kind'],
                                                    'role': device.get('role', '')}})
-            if path == '/history':
+            if path == '/history' and read:
                 query = urllib.parse.urlsplit(self.path).query
                 params = urllib.parse.parse_qs(query)
                 key = params.get('range', ['24h'])[0]

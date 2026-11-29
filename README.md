@@ -7,8 +7,8 @@
 
 - **门户首页** `/`：氛围入口，背景音乐、静谧模式、置顶服务。
 - **星图导航** `/nav`：全部服务入口，分类、搜索（名称/说明/别名）、收藏、网格/列表视图。
-- **星轨观测** `/monitor`：免登录的系统观测台，实时指标、历史图表、容器详情、服务探活。
-- **星港舰队** `/vps`：免登录的 VPS 监控台，舰队总览卡片与单机详情（CPU / 内存 / 网络 / 存储图表），由管理后台统一配置。
+- **星轨观测** `/monitor`：登录后可用的系统观测台，实时指标、历史图表、容器详情、服务探活。
+- **星港舰队** `/vps`：登录后可用的 VPS 监控台，舰队总览卡片与单机详情（CPU / 内存 / 网络 / 存储图表），由管理后台统一配置。
 - **管理后台** `/admin`：服务与分类管理、站点设置、账户与备份、目录热加载。
 
 新安装提供通用分类，导航默认留空，可在管理后台添加入口或导入目录。每张卡片按地址类型显示 **内**（家庭 LAN）/ **IP**（其它直连地址）/ **公**（公网域名）徽标，依赖飞牛桌面的应用显示「飞牛启动」说明。
@@ -40,7 +40,7 @@
 - **背景音乐**：默认内置 48 秒自制合成氛围音「无界」；支持上传 MP3/OGG/WAV/M4A/OPUS（≤25 MiB）或填 HTTPS 音源；带内容版本号的播放地址避免缓存；尊重浏览器自动播放策略。
 - **图标系统**：每个入口可用内置符号、官方品牌图标（随仓库分发）、上传图片或远程抓取并缓存到本站；内容哈希去重，SSRF/路径防护齐全。
 - **目录热加载**：NAS 侧放置可选的 `data/seed.json` 覆盖文件即可增补服务，保存后约 1 秒自动生效，不必重新构建镜像。
-- **星轨观测**：随镜像附带的 `collector` 采集器每 5 秒读取 /proc、挂载的 /sys、只读卷 statfs 与本机 Docker socket，并按 `data/collector/devices.json` 声明的清单经专用 SSH 密钥拉取局域网其它设备（Mac mini、OpenWrt 路由器）；门户免登录代理其快照与历史接口，页面按设备类型切换展示。
+- **星轨观测**：随镜像附带的 `collector` 采集器每 5 秒读取 /proc、挂载的 /sys、只读卷 statfs 与本机 Docker socket，并按 `data/collector/devices.json` 声明的清单经专用 SSH 密钥拉取局域网其它设备（Mac mini、OpenWrt 路由器）；门户验证登录后代理其快照与历史接口，页面按设备类型切换展示。
 - **星港舰队**：管理后台「VPS 监控」页签可配置任意多台远端服务器（主机 / 端口 / 用户 / SSH 私钥 / 采集间隔，可一键生成密钥对、测试连接）；配置经 compose 内网推送给采集器，采集器以专用密钥每台独立 SSH 轮询 `/proc`（含根分区 df 与连接跟踪），主机密钥首次连接自动记录（TOFU），之后任何变更都会被拒绝。私钥仅存本站数据库与采集器私有目录，不出现在导出备份中。1 小时细粒度留在内存，分钟级归档（系统 14 天、探活 3 天）落在 `data/collector/`，超期自动清理；容器列表来自 Docker 实时发现，新容器零配置出现，探活目标由目录自动同步。
 - **安全边界**：Secure/HttpOnly/SameSite=Strict Cookie、CSRF 与 Origin 校验、只读容器根文件系统、drop 全部 capabilities、no-new-privileges、CPU/内存/PID 限额、SQLite WAL；登录口令使用哈希存储，初始密码只落在数据目录且修改后即删除。
 
@@ -52,10 +52,14 @@
 git clone https://github.com/astralwaveorg/HomeHub.git
 cd HomeHub
 cp .env.example .env        # 适用本机 HTTP 预览
+(umask 077; python3 -c 'import secrets; print("HOMEHUB_COLLECTOR_TOKEN="+secrets.token_hex(32))' >> .env)
+chmod 600 .env
 docker compose up -d --build
 ```
 
 启动后访问 `http://127.0.0.1:48080`。Compose 把端口绑定在**仅回环**地址。正式部署时，在 NAS 的 `.env` 中填写对外 HTTPS 源（含非标准端口），并把 `HOMEHUB_COOKIE_SECURE` 设为 `true`。
+
+从旧版本升级时，保留已有的 `.env`；仅在尚无 `HOMEHUB_COLLECTOR_TOKEN` 时执行上面的生成命令。公开首页和导航可从分享域名打开；登录和观测请使用 `HOMEHUB_ORIGIN`。
 
 ### 方式二：直接运行（开发/预览）
 
@@ -88,6 +92,7 @@ python3 app.py admin-password
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
+| `HOMEHUB_COLLECTOR_TOKEN` | Compose 必填 | 门户与采集器的共享令牌；每个实例独立生成 |
 | `HOMEHUB_ORIGIN` | Compose 必填，直接运行默认为本机 `:8080` | 浏览器登录使用的源（协议、域名、端口），必须与地址栏完全一致 |
 | `HOMEHUB_COOKIE_SECURE` | `true` | Secure Cookie；仅 HTTP 本地预览时允许 `false` |
 | `HOMEHUB_ADMIN_USER` | `admin` | 仅用于初始化首个管理员，已有账户不受影响 |
@@ -221,7 +226,7 @@ npx --yes prettier@3.6.2 --write static/app.js static/styles.css static/index.ht
 ## 安全模型
 
 - 会话 Cookie：Secure、HttpOnly、SameSite=Strict；登录、登出、改密即时清理会话。
-- 全部写接口校验登录态 + CSRF + Origin；`HOMEHUB_ORIGIN` 是信任基线。
+- 登录要求请求源与 `HOMEHUB_ORIGIN` 一致，其他写接口还校验登录态和 CSRF。观测接口只向登录用户开放；采集器内部的观测和写接口另验共享令牌。
 - 容器：只读根、`cap_drop: ALL`、`no-new-privileges`、tmpfs `/tmp`、资源限额、仅回环端口。
 - 输入校验：上传类型/大小、图标路径白名单、SSRF 逐跳防护、SQLite 参数化查询。
 - 提示：导航页的可见性控制是展示层的；各服务自身的登录与访问控制永远保留。

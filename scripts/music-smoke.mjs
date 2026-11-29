@@ -195,7 +195,7 @@ async function main() {
         origin,
         "Fixture API must remain loopback-only",
       );
-      const headers = {};
+      const headers = { Origin: origin };
       if (cookie) headers.Cookie = cookie;
       if (csrf && method !== "GET") headers["X-CSRF-Token"] = csrf;
       if (body !== undefined) headers["Content-Type"] = "application/json";
