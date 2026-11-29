@@ -205,11 +205,11 @@ class IconAPITests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='homehub-icons-tests-')
         self.folder = Path(self.temp.name).resolve()
-        self.passwords = {'astral': secrets.token_urlsafe(24), 'icon-editor': secrets.token_urlsafe(24)}
+        self.passwords = {'admin': secrets.token_urlsafe(24), 'icon-editor': secrets.token_urlsafe(24)}
         pending = self.folder / 'initial-admin-password'
         fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as stream:
-            stream.write(self.passwords['astral'] + '\n')
+            stream.write(self.passwords['admin'] + '\n')
         with patch.dict(os.environ, {'HOMEHUB_DATA': str(self.folder), 'HOMEHUB_ORIGIN': 'https://icons.test', 'HOMEHUB_COOKIE_SECURE': 'true'}):
             spec = importlib.util.spec_from_file_location('icons_app_under_test', ROOT / 'app.py')
             self.app = importlib.util.module_from_spec(spec)
@@ -224,8 +224,8 @@ class IconAPITests(unittest.TestCase):
         self.server = self.app.Server(('127.0.0.1', 0), self.app.Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-        self.auth = self.login('astral')
-        self.category = self.request('GET', '/api/data')[1]['categories'][0]['id']
+        self.auth = self.login('admin')
+        self.category = self.request('GET', '/api/data', auth=self.auth)[1]['categories'][0]['id']
 
     def tearDown(self):
         self.server.shutdown()

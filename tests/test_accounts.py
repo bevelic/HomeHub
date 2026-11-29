@@ -16,13 +16,16 @@ class AccountTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix='homehub-accounts-')
+        (Path(cls.temp.name) / 'seed.json').write_bytes((ROOT/'tests/fixtures/catalog-configured.json').read_bytes())
         cls.env = dict(os.environ, HOMEHUB_DATA=cls.temp.name,
-                       HOMEHUB_ORIGIN='https://homehub.stream:8443', HOMEHUB_COOKIE_SECURE='true')
+                       HOMEHUB_ORIGIN='https://example.test:8443', HOMEHUB_COOKIE_SECURE='true',
+                       HOMEHUB_ADMIN_USER='fixture-owner')
         p = subprocess.run([sys.executable, str(ROOT/'app.py'), 'add-account', 'lvsp', 'lvsp-password-1024'],
                            env=cls.env, capture_output=True, text=True)
         assert p.returncode == 0, p.stderr
+        cls.owner_password = (Path(cls.temp.name) / 'initial-admin-password').read_text().strip()
         os.environ['HOMEHUB_DATA'] = cls.temp.name
-        os.environ['HOMEHUB_ORIGIN'] = 'https://homehub.stream:8443'
+        os.environ['HOMEHUB_ORIGIN'] = 'https://example.test:8443'
         os.environ['HOMEHUB_COOKIE_SECURE'] = 'true'
         spec = importlib.util.spec_from_file_location('accounts_app', ROOT/'app.py')
         cls.app = importlib.util.module_from_spec(spec)
@@ -39,7 +42,7 @@ class AccountTests(unittest.TestCase):
 
     def req(self, method, path, data=None, cookie=None, csrf=None):
         import http.client
-        h = {'Origin': 'https://homehub.stream:8443'}
+        h = {'Origin': 'https://example.test:8443'}
         if cookie: h['Cookie'] = cookie
         if csrf: h['X-CSRF-Token'] = csrf
         b = json.dumps(data).encode() if data is not None else None
@@ -56,10 +59,10 @@ class AccountTests(unittest.TestCase):
         assert s == 200, d
         return h['Set-Cookie'].split(';')[0], d['csrf']
 
-    def test_01_second_account_same_permissions_and_isolation(self):
-        # astral password is only on production; permission parity is covered
-        # by lvsp exercising full management endpoints in the tests below.
-        self.skipTest('astral credential intentionally unknown in fixtures')
+    def test_01_bootstrap_name_survives_a_restart(self):
+        owner, _ = self.login('fixture-owner', self.owner_password)
+        _, data, _ = self.req('GET', '/api/data', cookie=owner)
+        self.assertEqual(data['me']['username'], 'fixture-owner')
 
     def test_02_lvsp_can_manage_and_has_private_favorites(self):
         cookie, csrf = self.login('lvsp', 'lvsp-password-1024')

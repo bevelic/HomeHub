@@ -263,6 +263,7 @@
     state.category = "";
     state.favoritesOnly = false;
     clearOrbitTimers();
+    clearFleetTimers();
     if (location.pathname !== path) history.pushState({}, "", path);
     if (dialog.open) dialog.close();
     render();
@@ -286,7 +287,7 @@
     const url = new URL(anchor.href, location.origin);
     if (
       url.origin === location.origin &&
-      ["/", "/nav", "/admin", "/monitor"].includes(url.pathname) &&
+      ["/", "/nav", "/admin", "/monitor", "/vps"].includes(url.pathname) &&
       !url.hash
     ) {
       event.preventDefault();
@@ -299,6 +300,7 @@
     state.category = "";
     state.favoritesOnly = false;
     clearOrbitTimers();
+    clearFleetTimers();
     if (dialog.open) dialog.close();
     render();
   });
@@ -840,6 +842,7 @@
     if (state.route === "/admin") admin();
     else if (state.route === "/nav") navigation();
     else if (state.route === "/monitor") orbit();
+    else if (state.route === "/vps") fleet();
     else portal();
   }
   async function load() {
@@ -1036,7 +1039,7 @@
       el("div", "eyebrow", "YOUR PRIVATE SPACE"),
       el("h1", "", "欢迎回到 Homehub"),
       el("p", "", "登录后管理服务，解锁你的私密空间。"),
-      field("用户名", "username", "astral", "text", {
+      field("用户名", "username", "", "text", {
         required: true,
         autocomplete: "username",
       }),
@@ -1098,6 +1101,7 @@
     [
       ["links", "服务管理"],
       ["categories", "分类管理"],
+      ["vpses", "VPS 监控"],
       ["settings", "站点设置"],
       ["account", "账户与备份"],
     ].forEach(([value, label]) => {
@@ -1115,6 +1119,7 @@
     const panel = el("section", "admin-panel");
     main.append(heading, tabs, panel);
     if (state.adminTab === "categories") adminCategories(panel);
+    else if (state.adminTab === "vpses") adminVpses(panel);
     else if (state.adminTab === "settings") adminSettings(panel);
     else if (state.adminTab === "account") adminAccount(panel);
     else adminLinks(panel);
@@ -2063,6 +2068,219 @@
     loadCatalogStatus();
     panel.append(profileSection, section, catalogSection, backup);
   }
+  function adminVpses(panel) {
+    const toolbar = el("div", "admin-toolbar");
+    toolbar.append(
+      el("h2", "", "VPS 监控"),
+      button("＋ 添加 VPS", "button primary", () => editVps(null)),
+    );
+    panel.append(toolbar);
+    const hint = el(
+      "p",
+      "hint",
+      "监控由采集器经专用 SSH 连接读取：每台 VPS 需要一把私钥（可在添加时一键生成），对应公钥要追加到服务器的 ~/.ssh/authorized_keys。主机密钥首次连接自动记录，之后任何变更都会被拒绝；采集数据与星轨共用 14 天归档。",
+    );
+    const holder = el("div", "vps-list");
+    panel.append(hint, holder);
+    loadVpsAdmin(holder);
+  }
+
+  async function loadVpsAdmin(holder) {
+    holder.replaceChildren(el("p", "hint", "加载中…"));
+    let vpses = [];
+    const live = {};
+    try {
+      const data = await api("/api/vpses");
+      vpses = data.vpses || [];
+    } catch (error) {
+      holder.replaceChildren(el("p", "form-error", error.message));
+      return;
+    }
+    try {
+      const snap = await api("/api/metrics/snapshot");
+      (snap.devices || []).forEach((d) => {
+        if (d.kind === "vps") live[d.name] = d;
+      });
+    } catch {
+      /* 观测站离线时仅显示配置，不显示实时状态 */
+    }
+    holder.replaceChildren();
+    if (!vpses.length) {
+      holder.append(
+        el("p", "hint", "还没有配置任何 VPS。点击右上角「＋ 添加 VPS」：生成密钥对 → 把公钥追加到服务器 → 保存 → 测试连接。"),
+      );
+      return;
+    }
+    vpses.forEach((v) => holder.append(vpsRow(v, live[v.name])));
+  }
+
+  function vpsRow(v, liveInfo) {
+    const row = el("article", "vps-row");
+    const head = el("div", "vps-row-head");
+    const title = el("h3", "", "");
+    title.append(
+      Object.assign(el("span", "ship-dot " + (liveInfo ? (liveInfo.online === false ? "bad" : "ok") : "unknown")), {
+        title: liveInfo ? (liveInfo.online === false ? "采集异常" : "在线") : "状态未知",
+      }),
+      document.createTextNode(v.name),
+    );
+    if (liveInfo && liveInfo.error)
+      title.append(el("span", "vps-error", String(liveInfo.error).slice(0, 60)));
+    head.append(title, el("span", "vps-status", liveInfo ? (liveInfo.online === false ? "离线" : "在线") : "状态未知"));
+    row.append(head);
+    const meta = el("div", "vps-meta");
+    meta.append(
+      el("code", "vps-host", `${v.username}@${v.host}:${v.port}`),
+      el("span", "chip" + (v.enabled ? " active" : ""), v.enabled ? "已启用" : "已停用"),
+      el("span", "vps-interval", `${v.interval}s / 次`),
+    );
+    if (v.note) meta.append(el("span", "vps-note", v.note));
+    row.append(meta);
+    if (v.fingerprint) {
+      const fp = el("div", "vps-fingerprint", "密钥指纹 " + v.fingerprint);
+      fp.title = v.publicKey || "";
+      row.append(fp);
+    }
+    const testResult = el("p", "vps-test-result");
+    testResult.setAttribute("aria-live", "polite");
+    const actions = el("div", "form-actions vps-actions");
+    const test = button("测试连接", "button small", async () => {
+      test.disabled = true;
+      testResult.classList.remove("ok", "bad");
+      testResult.textContent = "连接中…";
+      try {
+        const result = await api(`/api/vpses/${v.id}/test`, { method: "POST", body: {} });
+        if (result.ok) {
+          testResult.textContent = `✅ ${result.identity?.hostname || v.host} · ${
+            result.identity?.os || "未知系统"
+          } · ${result.ms ?? "?"}ms`;
+          testResult.classList.add("ok");
+        } else {
+          testResult.textContent = `❌ ${result.error || "连接失败"}`;
+          testResult.classList.add("bad");
+        }
+      } catch (error) {
+        testResult.textContent = `❌ ${error.message}`;
+        testResult.classList.add("bad");
+      } finally {
+        test.disabled = false;
+      }
+    });
+    actions.append(
+      test,
+      button("编辑", "button small", () => editVps(v)),
+      button("删除", "button small danger", () =>
+        confirmAction(
+          "删除 VPS",
+          `将停止采集 ${v.name}（${v.host}）并移除其私钥；监控历史会保留。`,
+          async () => {
+            await api(`/api/vpses/${v.id}`, { method: "DELETE" });
+            dialog.close();
+            await refresh();
+            toast(`已删除 ${v.name}`);
+          },
+        ),
+      ),
+    );
+    row.append(actions, testResult);
+    return row;
+  }
+
+  function editVps(v) {
+    const isNew = !v;
+    const form = el("form", "settings-section");
+    form.append(el("h3", "", isNew ? "添加 VPS" : `编辑 VPS · ${v.name}`));
+    const grid = el("div", "form-grid");
+    grid.append(
+      field("名称", "name", v?.name || "", "text", {
+        required: true,
+        maxLength: 40,
+        hint: "仅限字母、数字、点、下划线、连字符；将作为监控设备名。",
+      }),
+      field("主机地址", "host", v?.host || "", "text", {
+        required: true,
+        placeholder: "vps.example.com 或 203.0.113.10",
+        hint: "只填域名或 IP，端口单独填写。",
+      }),
+      field("SSH 端口", "port", v?.port ?? 22, "number", { min: 1, max: 65535 }),
+      field("SSH 用户", "username", v?.username || "root", "text", {
+        required: true,
+        maxLength: 32,
+      }),
+      field("采集间隔（秒）", "interval", v?.interval ?? 60, "number", {
+        min: 15,
+        max: 3600,
+        hint: "15-3600 秒；公网 VPS 建议 60 秒起。",
+      }),
+      field("备注", "note", v?.note || "", "textarea", {
+        full: true,
+        maxLength: 200,
+        placeholder: "香港 · 主要跑哪些服务",
+      }),
+      checkbox("启用监控", "enabled", v ? v.enabled : true),
+    );
+    form.append(grid);
+    const keyLabel = field("SSH 私钥", "privateKey", "", "textarea", {
+      full: true,
+      placeholder: isNew
+        ? "-----BEGIN OPENSSH PRIVATE KEY----- …（或点击下方一键生成）"
+        : "编辑时留空表示保持现有密钥不变",
+      hint: "仅用于从 NAS 建立只读监控连接；密钥保存在本站数据库，不出现在备份导出中。",
+    });
+    $("textarea", keyLabel).rows = 7;
+    const pubBlock = el("div", "vps-pubkey");
+    pubBlock.hidden = true;
+    const pubCode = el("code", "vps-pubkey-code", "");
+    pubBlock.append(
+      el("span", "", "公开密钥（追加到服务器的 ~/.ssh/authorized_keys 后保存）"),
+      pubCode,
+    );
+    if (!isNew && v.publicKey) {
+      pubBlock.hidden = false;
+      pubCode.textContent = v.publicKey;
+    }
+    const keyActions = el("div", "form-actions");
+    const gen = button("生成新密钥对", "button small", async () => {
+      gen.disabled = true;
+      try {
+        const pair = await api("/api/vpses/keygen", { method: "POST", body: {} });
+        $("textarea", keyLabel).value = pair.privateKey;
+        pubCode.textContent = pair.publicKey;
+        pubBlock.hidden = false;
+        toast("已生成密钥对：请先把公钥追加到服务器，再保存并测试连接");
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        gen.disabled = false;
+      }
+    });
+    keyActions.append(gen);
+    const err = el("p", "form-error");
+    err.setAttribute("role", "alert");
+    const submit = button(isNew ? "添加 VPS" : "保存修改", "button primary");
+    submit.type = "submit";
+    form.append(keyLabel, keyActions, pubBlock, err, submit);
+    bindForm(form, submit, async (data) => {
+      const payload = {
+        name: String(data.get("name")).trim(),
+        host: String(data.get("host")).trim(),
+        port: Number(data.get("port")) || 22,
+        username: String(data.get("username")).trim(),
+        interval: Number(data.get("interval")) || 60,
+        note: String(data.get("note")).trim(),
+        enabled: data.has("enabled"),
+      };
+      const keyValue = String(data.get("privateKey") || "").trim();
+      if (keyValue) payload.privateKey = keyValue;
+      if (isNew) await api("/api/vpses", { method: "POST", body: payload });
+      else await api(`/api/vpses/${v.id}`, { method: "PUT", body: payload });
+      dialog.close();
+      await refresh();
+      toast(isNew ? "VPS 已添加，采集器约一分钟内开始拉取" : "VPS 已更新");
+    });
+    openDialog(isNew ? "添加 VPS" : `编辑 VPS · ${v.name}`, form);
+  }
+
   // ===== 星轨 · 系统观测 =====
 
   const ORBIT_RANGES = [
@@ -2450,7 +2668,7 @@
         ? [orbitState.snap.device]
         : [];
     if (!devices.length) return;
-    const symbols = { nas: "▤", mac: "⌂", openwrt: "⌁" };
+    const symbols = { nas: "▤", mac: "⌂", openwrt: "⌁", vps: "☁" };
     const activeName =
       ((orbitState.snap && orbitState.snap.device) || {}).name ||
       orbitState.device;
@@ -3548,6 +3766,531 @@
     clearTimeout(orbitResizeTimer);
     orbitResizeTimer = setTimeout(() => {
       if (state.route === "/monitor" && orbitState.hist) updateHistory();
+    }, 200);
+  });
+
+  // ===== 星港 · VPS 舰队 =====
+
+  const FLEET_REFRESH = [
+    [30, "30 秒"],
+    [60, "1 分钟"],
+    [300, "5 分钟"],
+  ];
+  const vpsState = {
+    range: store.get("vpsRange", "24h"),
+    interval: store.get("vpsInterval", 60),
+    ships: [],
+    snaps: {},
+    selected: store.get("vpsSelected", ""),
+    hist: null,
+    refs: {},
+    drefs: null,
+    timers: [],
+  };
+
+  function clearFleetTimers() {
+    vpsState.timers.forEach(clearInterval);
+    vpsState.timers = [];
+  }
+
+  function restartFleetTimers() {
+    if (state.route !== "/vps") return;
+    clearFleetTimers();
+    vpsState.timers.push(
+      setInterval(() => {
+        if (!document.hidden) fleetRefresh();
+      }, vpsState.interval * 1000),
+    );
+    vpsState.timers.push(setInterval(fleetTickHistory, 90000));
+  }
+
+  function fleetOffline(on) {
+    const banner = $(".fleet-offline");
+    if (banner) banner.hidden = !on;
+  }
+
+  function fleet() {
+    main.className = "monitor-page";
+    main.replaceChildren();
+    clearOrbitTimers();
+    clearFleetTimers();
+    vpsState.refs = { cards: {} };
+    vpsState.drefs = null;
+    const heading = el("div", "page-heading");
+    const titles = el("div");
+    const subtitle = el("p");
+    subtitle.append(
+      el("span", "poetic", "每一次远航都值得守望 · "),
+      document.createTextNode("散落在世界各地的服务器，停泊在同一个港口。"),
+    );
+    titles.append(
+      el("div", "eyebrow", "FLEET HARBOR"),
+      el("h1", "", "星港"),
+      subtitle,
+    );
+    heading.append(titles);
+    const offline = el("div", "orbit-offline fleet-offline");
+    offline.setAttribute("role", "alert");
+    offline.hidden = true;
+    offline.append(
+      el("span", "", "观测站暂时离线 · 采集器可能在启动中，正在自动重试。"),
+      button("立即重试", "button small", () => fleetRefresh()),
+    );
+    const toolbar = el("div", "orbit-toolbar");
+    const rangeSelect = el("select", "orbit-select");
+    rangeSelect.setAttribute("aria-label", "统计时长");
+    ORBIT_RANGES.forEach(([value, label]) => {
+      const option = el("option", "", label);
+      option.value = value;
+      if (vpsState.range === value) option.selected = true;
+      rangeSelect.append(option);
+    });
+    rangeSelect.value = vpsState.range;
+    rangeSelect.addEventListener("change", () => {
+      vpsState.range = rangeSelect.value;
+      store.set("vpsRange", vpsState.range);
+      fleetFetchHistory();
+    });
+    const refreshSelect = el("select", "orbit-select");
+    refreshSelect.setAttribute("aria-label", "实时刷新频率");
+    FLEET_REFRESH.forEach(([seconds, label]) => {
+      const option = el("option", "", label);
+      option.value = String(seconds);
+      if (vpsState.interval === seconds) option.selected = true;
+      refreshSelect.append(option);
+    });
+    refreshSelect.value = String(vpsState.interval);
+    refreshSelect.addEventListener("change", () => {
+      vpsState.interval = Number(refreshSelect.value);
+      store.set("vpsInterval", vpsState.interval);
+      restartFleetTimers();
+      fleetRefresh();
+    });
+    toolbar.append(rangeSelect, refreshSelect);
+    if (state.data.authenticated)
+      toolbar.append(internal("管理 VPS", "/admin", "button small"));
+    const ships = el("div", "ship-grid");
+    ships.setAttribute("aria-label", "VPS 舰队总览");
+    vpsState.refs.ships = ships;
+    const detail = el("div", "fleet-detail");
+    vpsState.refs.detail = detail;
+    main.append(heading, offline, toolbar, ships, detail);
+    fleetRefresh();
+    restartFleetTimers();
+  }
+
+  function fleetSelect(name) {
+    if (vpsState.selected === name) return;
+    vpsState.selected = name;
+    store.set("vpsSelected", name || "");
+    vpsState.hist = null;
+    renderShipCards();
+    fleetEnsureDetail();
+    // Populate vitals right away from the cached snapshot, then refresh it.
+    if (vpsState.snaps[name]) fleetUpdateDetail(vpsState.snaps[name]);
+    fleetFetchShip(name, vpsState.refs.cards[name]);
+    fleetFetchHistory();
+  }
+
+  function shipStat(label, value) {
+    const node = el("span", "ship-stat");
+    node.append(el("small", "", label), el("b", "", value));
+    return node;
+  }
+
+  function renderShipCards() {
+    const grid = vpsState.refs.ships;
+    if (!grid) return;
+    grid.replaceChildren();
+    vpsState.refs.cards = {};
+    if (!vpsState.ships.length) {
+      const box = el("div", "ship-empty");
+      box.append(
+        el("h3", "", "港口还没有停泊的舰船"),
+        el(
+          "p",
+          "",
+          "登录后在「管理后台 → VPS 监控」添加你的服务器：一键生成 SSH 密钥对，把公钥放进服务器的 authorized_keys，监控就会自动开始。",
+        ),
+      );
+      if (state.data.authenticated)
+        box.append(internal("前往添加 VPS", "/admin", "button primary"));
+      grid.append(box);
+      return;
+    }
+    vpsState.ships.forEach((ship) => {
+      const card = el(
+        "button",
+        "ship-card" + (ship.name === vpsState.selected ? " selected" : ""),
+      );
+      card.type = "button";
+      card.setAttribute("aria-pressed", String(ship.name === vpsState.selected));
+      card.addEventListener("click", () => fleetSelect(ship.name));
+      const dot = el("span", "ship-dot unknown");
+      dot.title = "等待采集数据";
+      const head = el("div", "ship-head");
+      head.append(dot, el("strong", "", ship.name));
+      if (ship.role) head.append(el("span", "ship-role", ship.role));
+      const osLine = el("div", "ship-os", "等待采集数据…");
+      const stats = el("div", "ship-stats");
+      const spark = el("div", "ship-spark");
+      card.append(head, osLine, stats, spark);
+      grid.append(card);
+      vpsState.refs.cards[ship.name] = { dot, osLine, stats, spark, ship };
+    });
+  }
+
+  async function fleetRefresh() {
+    try {
+      const snap = await api("/api/metrics/snapshot");
+      fleetOffline(false);
+      vpsState.ships = (snap.devices || []).filter((d) => d.kind === "vps");
+      if (
+        vpsState.selected &&
+        !vpsState.ships.some((d) => d.name === vpsState.selected)
+      ) {
+        vpsState.selected = "";
+        store.set("vpsSelected", "");
+        if (vpsState.refs.detail) vpsState.refs.detail.replaceChildren();
+        vpsState.drefs = null;
+        vpsState.hist = null;
+      }
+      renderShipCards();
+      await Promise.all(
+        vpsState.ships.map((d) => fleetFetchShip(d.name, vpsState.refs.cards[d.name])),
+      );
+      if (vpsState.selected) {
+        fleetEnsureDetail();
+        // Detail DOM is built after the snapshot fetches; fill it from cache
+        // so the vitals never sit at "—" until the next cycle.
+        if (vpsState.snaps[vpsState.selected])
+          fleetUpdateDetail(vpsState.snaps[vpsState.selected]);
+        if (!vpsState.hist) fleetFetchHistory();
+      }
+    } catch {
+      fleetOffline(true);
+    }
+  }
+
+  async function fleetFetchShip(name, ref) {
+    try {
+      const snap = await api(`/api/metrics/snapshot?device=${encodeURIComponent(name)}`);
+      vpsState.snaps[name] = snap;
+      if (ref) fleetUpdateCard(ref, name);
+      if (name === vpsState.selected) fleetUpdateDetail(snap);
+    } catch {
+      if (ref) {
+        ref.dot.className = "ship-dot bad";
+        ref.dot.title = "观测站离线";
+        ref.osLine.textContent = "采集失败 · 稍后自动重试";
+      }
+    }
+  }
+
+  function fleetUpdateCard(ref, name) {
+    const snap = vpsState.snaps[name] || {};
+    const s = snap.sample || {};
+    const info = snap.info || {};
+    const tail = snap.tail || {};
+    const meta = vpsState.ships.find((d) => d.name === name) || {};
+    const online = meta.online !== false && Boolean(s.t);
+    ref.dot.className = "ship-dot " + (online ? "ok" : "bad");
+    ref.dot.title = online ? "在线" : "离线";
+    ref.osLine.textContent =
+      [info.os, s.uptime != null ? `已运行 ${fmtDuration(s.uptime)}` : null]
+        .filter(Boolean)
+        .join(" · ") || "等待采集数据…";
+    const mem = s.mem || {};
+    const vol = (s.vol || {})["/"];
+    const diskPct = vol && vol.total ? Math.round((vol.used / vol.total) * 100) : null;
+    const primary = s.net_primary;
+    const net = primary ? (s.net || {})[primary] : null;
+    ref.stats.replaceChildren(
+      shipStat("CPU", s.cpu != null ? fmtPercent(s.cpu) : "—"),
+      shipStat("内存", mem.total ? `${Math.round((mem.used / mem.total) * 100)}%` : "—"),
+      shipStat("磁盘", diskPct != null ? `${diskPct}%` : "—"),
+      shipStat("网络", net && net.rx != null ? `↓${fmtRate(net.rx)}` : "—"),
+    );
+    ref.spark.replaceChildren(
+      tail.cpu && tail.cpu.some((v) => v != null)
+        ? sparkline(tail.cpu, ORBIT_COLORS.cpu, { width: 260, height: 36 })
+        : document.createTextNode(""),
+    );
+  }
+
+  function fleetEnsureDetail() {
+    const holder = vpsState.refs.detail;
+    if (!holder || !vpsState.selected) return;
+    if (vpsState.drefs && vpsState.drefs.detailFor === vpsState.selected) return;
+    holder.replaceChildren();
+    const ship = vpsState.ships.find((d) => d.name === vpsState.selected);
+    const inner = el("div", "fleet-detail-inner");
+    const head = el("div", "fleet-detail-head");
+    const title = el("h2", "", vpsState.selected);
+    if (ship?.role) title.append(el("small", "", ship.role));
+    head.append(title);
+    const refs = { detailFor: vpsState.selected };
+    const vitals = el("div", "orbit-vitals");
+    refs.cpu = vitalCard("CPU", "");
+    refs.mem = vitalCard("内存", "");
+    refs.load = vitalCard("负载", "");
+    refs.net = vitalCard("网络", "");
+    refs.disk = vitalCard("磁盘", "");
+    refs.conn = vitalCard("连接", "");
+    vitals.append(refs.cpu, refs.mem, refs.load, refs.net, refs.disk, refs.conn);
+    const grid = el("div", "orbit-grid");
+    const cpuPanel = orbitPanel("span-7", "算力", "CPU 使用率");
+    refs.cpuChart = el("div", "chart-holder");
+    cpuPanel.append(refs.cpuChart);
+    const memPanel = orbitPanel("span-5", "内存", "用量与交换");
+    refs.memChart = el("div", "chart-holder");
+    memPanel.append(refs.memChart);
+    const netPanel = orbitPanel("span-7", "网络", "接口实时速率");
+    refs.netChart = el("div", "chart-holder");
+    netPanel.append(refs.netChart);
+    const storagePanel = orbitPanel("span-5", "存储", "根分区用量与磁盘 I/O");
+    refs.vols = el("div", "vol-bars");
+    refs.ioChart = el("div", "chart-holder io-holder");
+    storagePanel.append(refs.vols, refs.ioChart);
+    const aboutPanel = orbitPanel("span-12", "系统信息", "这台远端服务器的模样");
+    refs.about = el("div", "about-list about-wide");
+    aboutPanel.append(refs.about);
+    grid.append(cpuPanel, memPanel, netPanel, storagePanel, aboutPanel);
+    inner.append(head, vitals, grid);
+    holder.append(inner);
+    vpsState.drefs = refs;
+  }
+
+  function fleetUpdateDetail(snap) {
+    const refs = vpsState.drefs;
+    if (!refs) return;
+    const s = snap.sample || {};
+    const info = snap.info || {};
+    const tail = snap.tail || {};
+    if (!s.t) {
+      refs.about.replaceChildren(
+        el("p", "hint", snap.error ? `暂无数据：${snap.error}` : "暂无数据：等待下一轮采集。"),
+      );
+      return;
+    }
+    vitalUpdate(
+      refs.cpu,
+      fmtPercent(s.cpu),
+      tail.cpu,
+      ORBIT_COLORS.cpu,
+      [info.os, info.kernel ? `内核 ${info.kernel}` : null].filter(Boolean).join(" · "),
+    );
+    const mem = s.mem || {};
+    vitalUpdate(
+      refs.mem,
+      mem.total ? `${fmtBytes(mem.used)} / ${fmtBytes(mem.total)}` : "—",
+      tail.mem_used,
+      ORBIT_COLORS.mem,
+      mem.total
+        ? `可用 ${fmtBytes(mem.available)} · 交换 ${fmtBytes(mem.swap_used)}`
+        : "",
+    );
+    const load = s.load || {};
+    vitalUpdate(
+      refs.load,
+      load.avg ? load.avg[0].toFixed(2) : "—",
+      tail.load,
+      ORBIT_COLORS.load,
+      load.avg
+        ? `5 分钟 ${load.avg[1].toFixed(2)} · 15 分钟 ${load.avg[2].toFixed(2)} · ${load.procs ?? "—"} 进程`
+        : "",
+    );
+    const primary = s.net_primary;
+    const net = primary ? (s.net || {})[primary] : null;
+    vitalUpdate(
+      refs.net,
+      net ? `↓ ${fmtRate(net.rx)}` : "—",
+      tail.net_rx,
+      ORBIT_COLORS.rx,
+      [
+        net ? `↑ ${fmtRate(net.tx)}` : null,
+        primary || null,
+        net && net.speed > 0 ? `${net.speed} Mb/s` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "暂无活动接口",
+    );
+    const vol = (s.vol || {})["/"];
+    const percent = vol && vol.total ? (vol.used / vol.total) * 100 : null;
+    const busiestIo = Object.values(s.io || {}).sort(
+      (a, b) => (b.r || 0) + (b.w || 0) - ((a.r || 0) + (a.w || 0)),
+    )[0];
+    vitalUpdate(
+      refs.disk,
+      percent != null ? `${percent.toFixed(0)}%` : "—",
+      tail.io_r,
+      ORBIT_COLORS.read,
+      [
+        vol ? `${fmtBytes(vol.used)} / ${fmtBytes(vol.total)}` : null,
+        vol?.fstype || null,
+        busiestIo ? `I/O 读 ${fmtRate(busiestIo.r)} · 写 ${fmtRate(busiestIo.w)}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    );
+    const conn = s.conntrack || {};
+    vitalUpdate(
+      refs.conn,
+      conn.count != null ? String(conn.count) : "—",
+      null,
+      ORBIT_COLORS.tx,
+      conn.count != null
+        ? `连接跟踪 · 上限 ${conn.max ?? "—"}`
+        : "连接跟踪不可用",
+    );
+    fleetVolBars(s.vol || {});
+    fleetAbout(info, s, snap);
+  }
+
+  function fleetVolBars(vols) {
+    const holder = vpsState.drefs?.vols;
+    if (!holder) return;
+    holder.replaceChildren();
+    const names = Object.keys(vols);
+    if (!names.length) {
+      holder.append(el("p", "hint", "暂未读到根分区用量。"));
+      return;
+    }
+    names.forEach((name) => {
+      const v = vols[name] || {};
+      const percent = v.total ? (v.used / v.total) * 100 : 0;
+      const row = el("div", "vol-row");
+      const head = el("div", "vol-head");
+      const label = el("strong", "", name);
+      label.title = v.device ? `${v.device} · ${v.fstype || ""}` : name;
+      head.append(
+        label,
+        el("span", "vol-fstype", v.fstype || ""),
+        el("span", "vol-nums", `${fmtBytes(v.used)} / ${fmtBytes(v.total)}`),
+      );
+      const bar = el("div", "vol-bar");
+      const fill = el("i");
+      fill.style.width = `${Math.min(100, percent)}%`;
+      if (percent > 90) fill.classList.add("hot");
+      else if (percent > 75) fill.classList.add("warm");
+      bar.append(fill);
+      row.append(head, bar);
+      holder.append(row);
+    });
+  }
+
+  function fleetAbout(info, s, snap) {
+    const holder = vpsState.drefs?.about;
+    if (!holder) return;
+    const conn = s.conntrack || {};
+    const rows = [
+      ["主机名", info.hostname || "—"],
+      ["操作系统", info.os || "—"],
+      ["内核", info.kernel || "—"],
+      ...(info.arch ? [["架构", info.arch]] : []),
+      ["已运行", s.uptime != null ? fmtDuration(s.uptime) : "—"],
+      ["连接跟踪", conn.count != null ? `${conn.count} / ${conn.max ?? "—"}` : "—"],
+      ["采集间隔", `${snap.interval}s · 上次 ${snap.sample?.t ? orbitTimeLabel(snap.sample.t) : "—"}`],
+      ["数据保留", "1 小时细粒度 · 14 天分钟归档"],
+      ["门户版本", state.data.version || "—"],
+    ];
+    holder.replaceChildren();
+    rows.forEach(([k, v]) => {
+      const row = el("div", "about-row");
+      row.append(el("span", "", k), el("strong", "", v));
+      holder.append(row);
+    });
+  }
+
+  async function fleetFetchHistory() {
+    if (!vpsState.selected) return;
+    try {
+      const hist = await api(
+        `/api/metrics/history?device=${encodeURIComponent(vpsState.selected)}&range=${encodeURIComponent(vpsState.range)}`,
+      );
+      vpsState.hist = hist;
+      fleetHistoryUpdate();
+    } catch {
+      /* 保留现有图表，等待下一轮 */
+    }
+  }
+
+  function fleetTickHistory() {
+    if (document.hidden) return;
+    fleetFetchHistory();
+  }
+
+  function fleetHistoryUpdate() {
+    const hist = vpsState.hist;
+    const refs = vpsState.drefs;
+    if (!hist || !refs) return;
+    const sys = hist.system || {};
+    const seriesOf = (values, name, color, fill) => ({
+      name,
+      values: values || [],
+      color,
+      fill,
+    });
+    timeChart(refs.cpuChart, {
+      times: sys.t || [],
+      series: [seriesOf(sys.cpu, "CPU 总量", ORBIT_COLORS.cpu, true)],
+      fmt: fmtPercent,
+    });
+    timeChart(refs.memChart, {
+      times: sys.t || [],
+      series: [
+        seriesOf(sys.mem_used, "已用", ORBIT_COLORS.mem, true),
+        seriesOf(sys.swap_used, "交换", ORBIT_COLORS.swap),
+      ],
+      fmt: (v) => fmtBytes(v),
+      height: 190,
+    });
+    const net = sys.net || {};
+    const snap = vpsState.snaps[vpsState.selected] || {};
+    const primaryNet =
+      (snap.sample || {}).net_primary ||
+      Object.keys(net).sort(
+        (a, b) =>
+          seriesMax((net[b] || {}).rx || []) - seriesMax((net[a] || {}).rx || []),
+      )[0];
+    const netSeries =
+      primaryNet && net[primaryNet]
+        ? [
+            seriesOf(net[primaryNet].rx, `${primaryNet} 下行`, ORBIT_COLORS.rx, true),
+            seriesOf(net[primaryNet].tx, `${primaryNet} 上行`, ORBIT_COLORS.tx),
+          ]
+        : [];
+    timeChart(refs.netChart, {
+      times: sys.t || [],
+      series: netSeries,
+      fmt: (v) => fmtRate(v),
+    });
+    const io = sys.io || {};
+    const topDisks = Object.keys(io)
+      .sort(
+        (a, b) =>
+          seriesMax((io[b] || {}).r || []) +
+          seriesMax((io[b] || {}).w || []) -
+          (seriesMax((io[a] || {}).r || []) + seriesMax((io[a] || {}).w || [])),
+      )
+      .slice(0, 2);
+    timeChart(refs.ioChart, {
+      times: sys.t || [],
+      series: topDisks.flatMap((d) => [
+        seriesOf((io[d] || {}).r, `${d} 读`, ORBIT_COLORS.read),
+        seriesOf((io[d] || {}).w, `${d} 写`, ORBIT_COLORS.write),
+      ]),
+      fmt: (v) => fmtRate(v),
+      height: 150,
+    });
+  }
+
+  let fleetResizeTimer = null;
+  window.addEventListener("resize", () => {
+    if (state.route !== "/vps" || !vpsState.hist) return;
+    clearTimeout(fleetResizeTimer);
+    fleetResizeTimer = setTimeout(() => {
+      if (state.route === "/vps" && vpsState.hist) fleetHistoryUpdate();
     }, 200);
   });
 

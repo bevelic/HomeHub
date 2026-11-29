@@ -1,0 +1,167 @@
+{
+  "settings": {
+    "title": "Test portal"
+  },
+  "categories": [
+    {
+      "id": 1,
+      "name": "影音与阅读",
+      "rank": 10,
+      "catalog_key": "category:media"
+    },
+    {
+      "id": 2,
+      "name": "音乐与创作",
+      "rank": 20,
+      "catalog_key": "category:music"
+    },
+    {
+      "id": 3,
+      "name": "文件与收藏",
+      "rank": 30,
+      "catalog_key": "category:files"
+    },
+    {
+      "id": 4,
+      "name": "生活空间",
+      "rank": 40,
+      "catalog_key": "category:life"
+    },
+    {
+      "id": 5,
+      "name": "下载与做种",
+      "rank": 50,
+      "catalog_key": "category:downloads"
+    },
+    {
+      "id": 6,
+      "name": "系统管理",
+      "rank": 60,
+      "catalog_key": "category:system"
+    },
+    {
+      "id": 7,
+      "name": "家庭应用",
+      "rank": 70,
+      "catalog_key": "category:apps"
+    },
+    {
+      "id": 8,
+      "name": "Private Track",
+      "rank": 8,
+      "catalog_key": "category:pt"
+    }
+  ],
+  "links": [
+    {
+      "category_id": 1,
+      "name": "有声书",
+      "url": "https://books.example.test:8443/",
+      "description": "有声书与播客，慢慢听世界",
+      "icon": "headphones",
+      "pinned": true,
+      "visibility": "public",
+      "rank": 10,
+      "aliases": "audiobookshelf abs 播客 阅读",
+      "catalog_key": "website:books",
+      "launch_mode": "direct"
+    },
+    {
+      "category_id": 2,
+      "name": "Navidrome",
+      "url": "https://music.example.test:8443/",
+      "description": "Navidrome · 私人音乐收藏",
+      "icon": "music",
+      "pinned": true,
+      "visibility": "public",
+      "rank": 40,
+      "aliases": "navidrome 音乐 听歌",
+      "catalog_key": "website:music",
+      "launch_mode": "direct",
+      "legacy_names": [
+        "音乐"
+      ]
+    },
+    {
+      "category_id": 2,
+      "name": "MusicBrainz",
+      "url": "https://mb.example.test:8443/",
+      "description": "开放音乐元数据库 · 自建镜像",
+      "icon": "music",
+      "pinned": false,
+      "visibility": "public",
+      "rank": 70,
+      "aliases": "musicbrainz mb 音乐数据库 元数据 标签 picard",
+      "catalog_key": "website:musicbrainz",
+      "launch_mode": "direct"
+    },
+    {
+      "category_id": 4,
+      "name": "情侣小站",
+      "url": "https://love.example.test:8443/",
+      "description": "两个人的专属空间",
+      "icon": "heart",
+      "pinned": true,
+      "visibility": "public",
+      "rank": 110,
+      "aliases": "lovespace 情侣 爱 生活",
+      "catalog_key": "website:love",
+      "launch_mode": "direct"
+    },
+    {
+      "category_id": 5,
+      "name": "订阅下载",
+      "url": "https://down.example.test:8443/",
+      "description": "qBittorrent · 订阅与手动下载",
+      "icon": "download",
+      "pinned": true,
+      "visibility": "public",
+      "rank": 120,
+      "aliases": "qb-sub qb qbit 订阅 下载",
+      "catalog_key": "website:down",
+      "launch_mode": "direct"
+    },
+    {
+      "category_id": 6,
+      "name": "1Panel",
+      "url": "https://panel.example.test:8443/entry",
+      "description": "容器、反代与证书管理",
+      "icon": "server",
+      "pinned": true,
+      "visibility": "public",
+      "rank": 170,
+      "aliases": "1panel docker 容器 面板 管理 openresty 反代 证书",
+      "catalog_key": "website:panel",
+      "launch_mode": "direct"
+    },
+    {
+      "category_id": 6,
+      "name": "ddns-go",
+      "url": "https://ddns.example.test:8443/",
+      "description": "ddns-go · 域名地址更新",
+      "icon": "globe",
+      "pinned": false,
+      "visibility": "public",
+      "rank": 200,
+      "aliases": "ddns-go dns 域名 动态",
+      "catalog_key": "website:ddns",
+      "launch_mode": "direct",
+      "legacy_names": [
+        "动态解析"
+      ]
+    },
+    {
+      "catalog_key": "fnos:tailscale",
+      "category_id": 6,
+      "name": "Tailscale",
+      "url": "https://fn.example.test:8443/cgi/ThirdParty/tailscale/index.cgi",
+      "description": "需在飞牛桌面启动 · VPN 与设备组网",
+      "icon": "network",
+      "pinned": false,
+      "visibility": "public",
+      "rank": 320,
+      "aliases": "tailscale vpn 组网",
+      "launch_mode": "fnos"
+    }
+  ]
+}

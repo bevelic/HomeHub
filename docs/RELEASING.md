@@ -2,45 +2,29 @@
 
 ## Scope and development contract
 
-This is an independent Git repository; the initial `main` baseline is `e264e7c`, tagged `v1.0.0`. Current source release is **1.8.0**. Work on branches, run checks, review the diff, then let the repository owner commit/merge. Never commit live data, `.env`, credentials, passwords, screenshots or backups. The public remote is `github.com/astralwaveorg/HomeHub` (set up with owner approval on 2026-10-31); do not add other remotes, force-push or run NAS deployment / password operations without a fresh owner request.
-
-From the repository root:
+Work on a branch. Update VERSION and CHANGELOG, run the checks, review the diff and commit. The authorized delivery target is the existing origin/main and NAS stack. Keep live data, .env files, credentials, screenshots and backups out of Git. The NAS normal deployment rejects lower versions and requires a new version for a different commit.
 
 ```sh
 python3 scripts/check.py
-# unittest (application + scripts), node --check for static JS, JSON catalog checks
+git diff --check
+# Commit the reviewed changes, then set these for the deployment environment:
+export HOMEHUB_SSH_HOST=nas
+export HOMEHUB_PUBLIC_URL=https://portal.example.test:8443
+python3 scripts/release.py ship
 ```
 
-Python 3.12+ and Node.js are local/CI prerequisites; application runtime is stdlib-only. Keep `VERSION` synchronized with the intended release. Package only reviewed, **clean committed** source. Untracked files also fail the clean gate. Output must be outside this repository. Packaging uses `git archive` of HEAD, fixed selected paths and Git timestamps, so the same commit produces identical tar bytes and SHA256. No working-tree or live-data content is archived. Tar is deliberately uncompressed for reproducibility and easy inspection.
+Set the URL to the actual formal HTTPS origin. `ship` checks and packages the clean commit, verifies its SHA256, pushes the exact commit to origin/main without force, confirms the remote ref, and deploys that artifact. Add `--dry-run` to check the package without pushing or connecting to the NAS. Python 3.12+ and Node.js are required for checks.
 
-## Today: operator-driven release
+For manual troubleshooting, `package --output <outside-repo>` creates a reproducible archive and manifest. `deploy --manifest <file> --dry-run` verifies the artifact without connecting; omit `--dry-run` to deploy the checked commit. `deploy`, `rollback`, and `ship` accept `--host` and `--public-url` instead of the environment variables.
 
-First the owner commits the reviewed changes (scripts do **not** commit). Then:
-
-```sh
-python3 scripts/release.py package --output /tmp/homehub-release-1.8.0
-# Prints /tmp/homehub-release-1.8.0/homehub-1.8.0-<fullcommit>.tar.json
-python3 scripts/release.py deploy \
-  --manifest /tmp/homehub-release-1.8.0/homehub-1.8.0-<fullcommit>.tar.json \
-  --dry-run
-```
-
-Replace `<fullcommit>` with the printed filename. Dry-run verifies local artifact integrity and prints scope; it does not connect, build or probe NAS. Normal releases use the command below **without** any publication flag:
-
-```sh
-python3 scripts/release.py deploy \
-  --manifest /tmp/homehub-release-1.8.0/homehub-1.8.0-<fullcommit>.tar.json
-```
-
-**Normal releases omit `--publish-existing`.** The flag was used for the owner's approved one-time publication in 1.1.0; any later use needs fresh explicit approval. Their `sync-catalog` adds missing defaults and respects existing edits, visibility, names and catalog tombstones. The one-time option is an explicit content change, not a generic deployment default. Catalog migration must stay backward-compatible with retained older images. A code rollback does not undo a successful catalog change.
-
-Optional arguments: `--host root@10.0.1.2` (default), `--public-url https://homehub.stream:8443` (default). The public origin is checked from NAS, with normal certificate verification; DNS/hairpin routing must therefore work there. HTTP/IP addresses are not a replacement for production HTTPS health.
+Normal releases omit `--publish-existing`. The catalog only adds missing entries from the site overlay, respects existing URLs and visibility, and does not revive deleted entries. The publication flag for a direct deploy needs separate owner approval.
 
 ### NAS prerequisites (verify before first deployment)
 
 - Authorized SSH access, known_hosts enrolled from a trusted source; existing identity/agent available. Client always uses BatchMode, StrictHostKeyChecking=yes, ConnectTimeout=10. Never auto-accept changed keys, send passwords or expose a public SSH port.
 - NAS `python3` with stdlib `sqlite3`, `fcntl`, TLS CA certificates; Docker CLI and Compose v2 supporting `--pull never`. Executor runs on the NAS host, not inside an unrelated app.
 - Existing `/vol1/1000/docker/homehub` is the actual Compose root, existing container `homehub`, existing `data/homehub.db`; script intentionally refuses first-install/bootstrap. Root and scoped paths must not be symlinks. Adequate space for build context, retained image and private backups. Existing data ownership 1000:1000 stays unchanged.
+- NAS-only Compose `.env` sets `HOMEHUB_ORIGIN` to the same formal HTTPS origin used by the deployment health checks. Do not put this file in Git or download it.
 - NAS can build the digest-pinned Python base image (cached or registry reachable). No registry image publishing is required; release images remain local.
 - No concurrent manual changes to this service during deployment. Script locks serialize scripted deploys/rollbacks, not manual 1Panel operations or arbitrary shell commands. Existing tools must continue using this same project root.
 
@@ -49,7 +33,7 @@ Optional arguments: `--host root@10.0.1.2` (default), `--public-url https://home
 1. Verify archive SHA256 locally, stream only artifact+manifest over strict SSH. A small bootstrap stores immutable content under `/vol1/1000/docker/homehub/releases/<fullcommit>/`; executor is loaded from that checked archive. Nothing is downloaded from NAS.
 2. Acquire nonblocking flock at the fixed project's `.release.lock`. Validate all runtime paths and archive regular-file types. Never extract arbitrary tar paths. Build the allowlisted source **before replacing live files** into `homehub-portal:<version>-<fullcommit>`. Existing immutable tags must have matching revision labels; they are not rebuilt.
 3. Make a private `backups/<UTCtimestamp>-<random8>/`: online SQLite backup (including WAL state via SQLite API), media copy, allowlisted old source and filtered runtime metadata (image ID/tag only). The current container image ID is retained under a dedicated tag, including the original v1.0.0 image when no old release manifest exists. Backups contain sensitive data; stay on NAS with restrictive permissions, never uploaded as Actions artifacts. Initial-password and `.env` are neither read nor copied. The online database backup and media copy are not a single cross-file snapshot; avoid concurrent music uploads while deploying.
-4. Briefly stop **only homehub**, replace individual allowlisted runtime files with atomic renames, and set installed Compose's fallback image to the immutable release. `HOMEHUB_IMAGE` can override this at invocation. The default in the deployed Compose file is pinned so normal 1Panel/Compose restarts do not revert to a mutable old image. Existing `.env` must not define an unintended `HOMEHUB_IMAGE` override; no script reads or rewrites it. Root/data/project stay in place.
+4. Briefly stop the HomeHub portal, replace individual allowlisted runtime files with atomic renames, and set installed Compose's fallback image to the immutable release. `HOMEHUB_IMAGE` can override this at invocation. The default in the deployed Compose file is pinned so normal 1Panel/Compose restarts do not revert to a mutable old image. Existing `.env` must not define an unintended `HOMEHUB_IMAGE` override; no script reads or rewrites it. Root/data/project stay in place.
 5. `docker compose --project-directory <fixed-root> -f <fixed-compose> up -d --no-deps --no-build --pull never homehub`. No OpenResty/router/reverse-proxy/other-container modification, no moving the stack or data, no Compose down, no image prune.
 6. Check backend `/api/health` plus public `/api/health`, `/`, `/nav`; the release's health version must match VERSION. Execute `python /app/app.py sync-catalog` (optional one-time flag), then recheck. Record `releases/current.json` only on success.
 7. Any replacement/start/health/catalog failure attempts automatic **code/image-only** rollback from the freshly retained source+actual image. Failure exits nonzero even if rollback succeeds. If rollback itself fails, retain all backups/artifacts and inspect the service locally; scripts never broaden scope or delete data to "repair" it.
@@ -67,13 +51,13 @@ python3 scripts/release.py rollback --backup 20260101T010101Z-12345678 --dry-run
 python3 scripts/release.py rollback --backup 20260101T010101Z-12345678
 ```
 
-Manual rollback first saves the current state to a new NAS-only backup. It verifies retained image ID, restores allowlisted source and Compose image selection, recreates only homehub and checks backend/public health. Works for original v1.0.0 even though that source has no VERSION/catalog module/release manifest. **It never restores SQLite or media**, so administrator hashes, sessions, settings, custom links and post-deploy data remain intact. Do not prune retained images/backups until the rollback window ends.
+Manual rollback first saves the current state to a new NAS-only backup. It verifies retained image ID, restores allowlisted source and Compose image selection, recreates the HomeHub services and checks backend/public health. Works for original v1.0.0 even though that source has no VERSION/catalog module/release manifest. **It never restores SQLite or media**, so administrator hashes, sessions, settings, custom links and post-deploy data remain intact. Do not prune retained images/backups until the rollback window ends.
 
 **Data rollback is a separate destructive operation and is intentionally not automated.** It loses newer changes/sessions and can regress passwords; require explicit authorization, take a new backup, stop only this service and plan DB+WAL/media consistency. Ordinary code failure is not permission to restore an old database. Forward schema migrations must be reviewed for compatibility with the intended rollback image.
 
-## Future private GitHub and one-click deployment
+## Optional GitHub Actions deployment
 
-No GitHub remote/repository is created or pushed by this task. When the owner chooses to publish:
+Local `ship` is the normal delivery path. Leave the NAS runner workflow disabled unless configured separately:
 
 - Prefer a trusted private repository. Review members, branch protection and CI; protect `main` and require Checks. CI push/PR checks run on independent `ubuntu-latest` runners without NAS credentials.
 - Manually register a dedicated self-hosted runner labelled **homehub-deploy**, on the trusted private network/VPN with NAS access, Python 3.12+ and Node. Do not expose NAS SSH to the Internet. Do not register this privileged runner for untrusted repositories or run untrusted PR code on it. A persistent privileged runner is a trust boundary, not a sandbox.

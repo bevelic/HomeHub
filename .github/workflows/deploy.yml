@@ -31,10 +31,11 @@ jobs:
         shell: bash
         env:
           HOMEHUB_SSH_HOST: ${{ vars.HOMEHUB_SSH_HOST }}
+          HOMEHUB_PUBLIC_URL: ${{ vars.HOMEHUB_PUBLIC_URL }}
           PUBLISH_EXISTING: ${{ inputs.publish_existing }}
         run: |
           set -euo pipefail
           files=("$RUNNER_TEMP/homehub-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/"*.tar.json)
           args=()
           if [[ "$PUBLISH_EXISTING" == true ]]; then args+=(--publish-existing); fi
-          python3 scripts/release.py deploy --host "${HOMEHUB_SSH_HOST:-root@10.0.1.2}" --manifest "${files[0]}" "${args[@]}"
+          python3 scripts/release.py deploy --manifest "${files[0]}" "${args[@]}"

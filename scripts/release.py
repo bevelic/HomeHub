@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Homehub release client. No network calls unless deploy/rollback omit --dry-run."""
+"""Homehub release client. Dry runs never push or connect to NAS."""
 import argparse
 import hashlib
 import io
@@ -11,6 +11,8 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import tempfile
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10']
@@ -101,47 +103,91 @@ def transport(manifest_path):
     return buf.getvalue(), manifest
 
 
+def check_source():
+    subprocess.run([sys.executable, str(ROOT / 'scripts/check.py')], cwd=ROOT, check=True)
+
+
+def deploy_manifest(path, host, public_url, dry_run=False, publish_existing=False):
+    data, manifest = transport(path)
+    args = ['--public-url', public_url]
+    if publish_existing:
+        args.append('--publish-existing')
+    print(f"Deploy {manifest['version']} {manifest['revision']} to {host}; fixed Homehub root only", flush=True)
+    if dry_run:
+        print('DRY RUN: no SSH, upload, build, backup or runtime changes')
+        return
+    subprocess.run([*SSH, host, shlex.join(['python3', '-c', BOOTSTRAP, *args])], input=data, check=True)
+
+
+def push_main(revision, root=ROOT):
+    main = 'refs/heads/main'
+    # Push the exact archived commit, without force. Transport only a confirmed main revision.
+    subprocess.run(['git', 'push', 'origin', f'{revision}:{main}'], cwd=root, check=True)
+    fetched = git('ls-remote', '--exit-code', 'origin', main, root=root).decode().split()
+    if fetched != [revision, main]:
+        raise ValueError('origin/main no longer points at the checked release; deployment stopped')
+
+
+def ship(host, public_url, dry_run=False):
+    check_source()
+    with tempfile.TemporaryDirectory(prefix='homehub-release-') as output:
+        path = package(output)
+        deploy_manifest(path, host, public_url, dry_run=True)
+        revision = json.loads(path.read_text())['revision']
+        if dry_run:
+            print(f'DRY RUN: would push {revision} to origin/main and deploy it')
+            return
+        push_main(revision)
+        deploy_manifest(path, host, public_url)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     sub.add_parser('check')
     pk = sub.add_parser('package'); pk.add_argument('--output', required=True)
-    for cmd in ('deploy', 'rollback'):
+    for cmd in ('deploy', 'rollback', 'ship'):
         q = sub.add_parser(cmd)
-        q.add_argument('--host', default='root@10.0.1.2')
-        q.add_argument('--public-url', default='https://homehub.stream:8443')
+        q.add_argument('--host', default=os.environ.get('HOMEHUB_SSH_HOST'))
+        q.add_argument('--public-url', default=os.environ.get('HOMEHUB_PUBLIC_URL'))
         q.add_argument('--dry-run', action='store_true')
         if cmd == 'deploy':
             q.add_argument('--manifest', required=True)
             q.add_argument('--publish-existing', action='store_true', help='Approved one-time catalog visibility migration')
-        else:
+        elif cmd == 'rollback':
             q.add_argument('--backup', required=True, help='Backup basename printed by deploy; never restores data')
     a = p.parse_args()
     if a.command == 'check':
-        subprocess.run([sys.executable, str(ROOT / 'scripts/check.py')], check=True)
+        check_source()
     elif a.command == 'package':
-        subprocess.run([sys.executable, str(ROOT / 'scripts/check.py')], check=True)
+        check_source()
         package(a.output)
     else:
-        if not re.fullmatch(r'[a-zA-Z0-9_.@:-]+', a.host) or a.host.startswith('-'):
-            p.error('Invalid SSH host')
-        extra = ['--public-url', a.public_url]
+        if not a.host or not re.fullmatch(r'[a-zA-Z0-9_.@:-]+', a.host) or a.host.startswith('-'):
+            p.error('Supply a valid --host or HOMEHUB_SSH_HOST')
+        try:
+            origin = urlsplit(a.public_url or '')
+            if (origin.scheme != 'https' or not origin.hostname or origin.username is not None
+                    or origin.path not in ('', '/') or origin.query or origin.fragment
+                    or origin.port == 0 or any(c.isspace() for c in a.public_url)):
+                raise ValueError()
+        except ValueError:
+            p.error('Supply an HTTPS origin with --public-url or HOMEHUB_PUBLIC_URL')
+        if a.command == 'ship':
+            ship(a.host, a.public_url, a.dry_run)
+            return
         if a.command == 'deploy':
-            data, manifest = transport(a.manifest)
-            if a.publish_existing: extra.append('--publish-existing')
-            command = ['python3', '-c', BOOTSTRAP, *extra]
-            print(f"Deploy {manifest['version']} {manifest['revision']} to {a.host}; fixed Homehub root only", flush=True)
-        else:
-            if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}', a.backup):
-                p.error('Invalid backup basename')
-            data = b''
-            executor = (ROOT / 'scripts/deploy_remote.py').read_text()
-            command = ['python3', '-c', executor, 'rollback', a.backup, *extra]
-            print(f'Code/image rollback using {a.backup}; live data retained', flush=True)
+            deploy_manifest(a.manifest, a.host, a.public_url, a.dry_run, a.publish_existing)
+            return
+        if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}', a.backup):
+            p.error('Invalid backup basename')
+        executor = (ROOT / 'scripts/deploy_remote.py').read_text()
+        command = ['python3', '-c', executor, 'rollback', a.backup, '--public-url', a.public_url]
+        print(f'Code/image rollback using {a.backup}; live data retained', flush=True)
         if a.dry_run:
             print('DRY RUN: no SSH, upload, build, backup or runtime changes')
             return
-        subprocess.run([*SSH, a.host, shlex.join(command)], input=data, check=True)
+        subprocess.run([*SSH, a.host, shlex.join(command)], input=b'', check=True)
 
 
 if __name__ == '__main__':

@@ -213,6 +213,20 @@ def pin_compose(content, image):
     return text.encode()
 
 
+def check_release_version(version, revision):
+    current = safe(ROOT / 'releases/current.json')
+    if not current.is_file():
+        return
+    previous = json.loads(current.read_text())
+    previous_version = previous['version']
+    if not re.fullmatch(r'\d+\.\d+\.\d+', previous_version):
+        raise ValueError('Invalid installed release version')
+    incoming = tuple(map(int, version.split('.')))
+    installed = tuple(map(int, previous_version.split('.')))
+    if incoming < installed or (incoming == installed and revision != previous['revision']):
+        raise ValueError('New releases need a version above the recorded NAS release')
+
+
 def deploy(stage, public_url, publish_existing=False):
     stage = safe(Path(stage))
     if stage.parent != ROOT / 'releases' or not re.fullmatch('[0-9a-f]{40}', stage.name):
@@ -222,6 +236,7 @@ def deploy(stage, public_url, publish_existing=False):
     if m['revision'] != stage.name or hashlib.sha256(archive).hexdigest() != m['sha256']:
         raise ValueError('Release integrity mismatch')
     if not re.fullmatch(r'\d+\.\d+\.\d+', m['version']): raise ValueError('Invalid version')
+    check_release_version(m['version'], m['revision'])
     source = safe(stage / 'source')
     source.mkdir(exist_ok=True)
     contents = {}

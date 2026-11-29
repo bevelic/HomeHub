@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -30,7 +31,8 @@ STATIC = ROOT / 'static'
 VERSION = (ROOT / 'VERSION').read_text().strip() if (ROOT / 'VERSION').is_file() else '1.0.0'
 ASSET_VERSION = hashlib.sha256(b''.join((STATIC / name).read_bytes() for name in ('app.js','styles.css','icons.js'))).hexdigest()[:16]
 DB = DATA / 'homehub.db'
-ORIGIN = os.environ.get('HOMEHUB_ORIGIN', 'https://homehub.stream:8443').rstrip('/')
+ORIGIN = os.environ.get('HOMEHUB_ORIGIN', 'http://127.0.0.1:8080').rstrip('/')
+USERNAME = re.compile(r'[A-Za-z0-9_.-]{2,40}')
 COOKIE_SECURE = os.environ.get('HOMEHUB_COOKIE_SECURE', 'true').lower() == 'true'
 SESSION_SECONDS = 7 * 24 * 3600
 COOKIE = '__Host-homehub' if COOKIE_SECURE else 'homehub-dev'
@@ -388,6 +390,168 @@ def remove_overlay():
         os.chmod(backup, 0o600)
 
 
+# ---- VPS fleet (owner-managed in the admin UI; polled by the collector) ----------
+
+VPS_NAME = re.compile(r'[A-Za-z0-9_.-]{1,40}')
+VPS_HOST = re.compile(r'[A-Za-z0-9]([A-Za-z0-9._-]{0,252}[A-Za-z0-9])?')
+VPS_USER = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]{0,31}')
+VPS_MAX = 50
+VPS_SYNC = {'last_error': 0.0}
+
+
+def vps_fields(v, existing=None):
+    """Validate a VPS payload; private_key None means keep the stored key."""
+    if not isinstance(v, dict):
+        raise APIError(400, '参数格式不正确')
+    name = text(v.get('name', ''), '名称', 40, True)
+    if not VPS_NAME.fullmatch(name):
+        raise APIError(400, '名称仅限 1-40 位字母、数字、点、下划线、连字符')
+    host = text(v.get('host', ''), '主机地址', 200, True)
+    if not VPS_HOST.fullmatch(host):
+        raise APIError(400, '主机地址格式不正确（域名或 IP，不含端口与账号）')
+    port = v.get('port', 22)
+    if isinstance(port, bool) or not isinstance(port, (int, float)) or not float(port).is_integer() \
+            or not 1 <= int(port) <= 65535:
+        raise APIError(400, '端口应为 1-65535 的整数')
+    username = text(v.get('username', 'root'), '用户名', 32, True)
+    if not VPS_USER.fullmatch(username):
+        raise APIError(400, '用户名格式不正确')
+    interval = v.get('interval', 60)
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)) \
+            or not float(interval).is_integer() or not 15 <= int(interval) <= 3600:
+        raise APIError(400, '采集间隔应为 15-3600 秒的整数')
+    enabled = v.get('enabled', True)
+    if not isinstance(enabled, bool):
+        raise APIError(400, '启用标记必须为布尔值')
+    note = text(v.get('note', ''), '备注', 200)
+    raw_key = v.get('privateKey', None if existing is not None else '')
+    private_key = None
+    if raw_key is not None:
+        private_key = str(raw_key).strip()
+        if private_key:
+            if '\x00' in private_key or len(private_key) > 32768:
+                raise APIError(400, '私钥内容无效或超出 32 KiB')
+            lines = [line for line in private_key.splitlines() if line.strip()]
+            if (len(lines) < 3 or not lines[0].startswith('-----BEGIN')
+                    or 'PRIVATE KEY-----' not in lines[0]
+                    or not lines[-1].startswith('-----END')):
+                raise APIError(400, '请粘贴完整的 OpenSSH/PEM 私钥（-----BEGIN … PRIVATE KEY-----）')
+            private_key = '\n'.join(lines) + '\n'
+    return {'name': name, 'host': host, 'port': int(port), 'username': username,
+            'interval': int(interval), 'enabled': int(enabled), 'note': note,
+            'private_key': private_key}
+
+
+def derive_public_key(private_key):
+    """Best-effort OpenSSH public key for display, via ssh-keygen in tmpfs."""
+    if not private_key:
+        return ''
+    tmp = Path('/tmp') / ('.homehub-derive-' + secrets.token_hex(8))
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(private_key)
+        result = subprocess.run(['ssh-keygen', '-y', '-f', str(tmp)],
+                                capture_output=True, timeout=10)
+        if result.returncode == 0:
+            return result.stdout.decode('ascii', 'replace').strip()[:600]
+        return ''
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def key_fingerprint(public_key):
+    """OpenSSH-style SHA256 fingerprint of a public key line."""
+    parts = str(public_key or '').split()
+    if len(parts) < 2:
+        return ''
+    try:
+        blob = base64.b64decode(parts[1])
+    except (ValueError, IndexError):
+        return ''
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip('=')
+    return 'SHA256:' + digest
+
+
+def vps_row_out(row):
+    return {'id': row['id'], 'name': row['name'], 'host': row['host'], 'port': row['port'],
+            'username': row['username'], 'interval': row['interval'],
+            'enabled': bool(row['enabled']), 'note': row['note'],
+            'hasKey': bool(row['private_key']), 'publicKey': row['public_key'] or '',
+            'fingerprint': key_fingerprint(row['public_key']),
+            'created': row['created'], 'updated': row['updated']}
+
+
+def push_vpses(force=False):
+    """Push the full VPS list (incl. key material) to the internal collector.
+
+    The collector runs with capabilities dropped and cannot read portal-owned
+    0600 files, so the manifest is delivered over the compose network like the
+    probe targets; it persists its own root-owned copy.
+    """
+    try:
+        with db() as c:
+            rows = [dict(r) for r in c.execute('SELECT id,name,host,port,username,interval,enabled,note,private_key FROM vpses ORDER BY id')]
+        payload = json.dumps({'vpses': [
+            {'id': r['id'], 'name': r['name'], 'host': r['host'], 'port': r['port'],
+             'username': r['username'], 'interval': r['interval'], 'enabled': bool(r['enabled']),
+             'role': r['note'], 'privateKey': r['private_key']} for r in rows]}).encode()
+        request = urllib.request.Request(COLLECTOR + '/vpses', data=payload, method='PUT',
+                                         headers={'Content-Type': 'application/json'})
+        with COLLECTOR_OPENER.open(request, timeout=5) as response:
+            response.read()
+        VPS_SYNC['last_error'] = 0.0
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError, sqlite3.Error) as error:
+        if force or time.monotonic() - VPS_SYNC['last_error'] > 600:
+            print('VPS fleet push failed:', type(error).__name__, flush=True)
+        VPS_SYNC['last_error'] = time.monotonic()
+
+
+def vps_sync_loop():
+    """Periodically reconcile the collector-side fleet with the database."""
+    while True:
+        push_vpses()
+        time.sleep(300)
+
+
+def generate_vps_keypair():
+    """Owner-facing keypair generation; the private key is never persisted."""
+    tmp = Path('/tmp') / ('.homehub-keygen-' + secrets.token_hex(8))
+    pub = Path(str(tmp) + '.pub')
+    try:
+        result = subprocess.run(['ssh-keygen', '-t', 'ed25519', '-N', '', '-C', 'homehub-monitor',
+                                 '-f', str(tmp)], capture_output=True, timeout=10)
+        if result.returncode != 0:
+            detail = result.stderr.decode('utf-8', 'replace').strip().splitlines()
+            raise APIError(500, detail[-1][:120] if detail else '密钥生成失败，请重试')
+        return {'privateKey': tmp.read_text().strip() + '\n',
+                'publicKey': pub.read_text().strip()[:600]}
+    except (OSError, subprocess.SubprocessError):
+        raise APIError(500, '密钥生成失败，请重试')
+    finally:
+        tmp.unlink(missing_ok=True)
+        pub.unlink(missing_ok=True)
+
+
+def collector_vps_test(payload):
+    """Proxy an identity probe to the collector; returns (status, body)."""
+    body = json.dumps(payload).encode()
+    request = urllib.request.Request(COLLECTOR + '/vpses/test', data=body, method='POST',
+                                     headers={'Content-Type': 'application/json'})
+    try:
+        with COLLECTOR_OPENER.open(request, timeout=30) as response:
+            return 200, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read())
+        except (ValueError, OSError):
+            return error.code, {'error': '测试请求失败'}
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        raise APIError(503, '观测站暂时离线，采集器尚未就绪，请稍后重试')
+
+
 def init():
     DATA.mkdir(parents=True, exist_ok=True)
     os.chmod(DATA, 0o700)
@@ -403,6 +567,11 @@ def init():
         CREATE TABLE IF NOT EXISTS favorites(account_id INTEGER NOT NULL REFERENCES accounts(id), link_id INTEGER NOT NULL REFERENCES links(id) ON DELETE CASCADE, PRIMARY KEY(account_id,link_id));
         CREATE TABLE IF NOT EXISTS prefs(account_id INTEGER PRIMARY KEY REFERENCES accounts(id), music_autoplay INTEGER, volume REAL, muted INTEGER);
         CREATE TABLE IF NOT EXISTS catalog_state(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS vpses(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+            host TEXT NOT NULL, port INTEGER NOT NULL DEFAULT 22, username TEXT NOT NULL DEFAULT 'root',
+            private_key TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL DEFAULT '',
+            interval INTEGER NOT NULL DEFAULT 60, enabled INTEGER NOT NULL DEFAULT 1,
+            note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0);
         ''')
         try:
             c.execute('ALTER TABLE sessions ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0')
@@ -429,6 +598,9 @@ def init():
                 c.execute('INSERT INTO links('+','.join(v)+') VALUES('+','.join('?' for _ in v)+')', tuple(v.values()))
                 catalog.remember(c, 'link', item['catalog_key'])
         if not c.execute('SELECT 1 FROM admin').fetchone():
+            username = os.environ.get('HOMEHUB_ADMIN_USER', 'admin')
+            if not USERNAME.fullmatch(username):
+                raise RuntimeError('HOMEHUB_ADMIN_USER must be 2-40 letters, numbers, dots, underscores or hyphens')
             secret_file = DATA / 'initial-admin-password'
             # Reuse a pending bootstrap secret if startup was interrupted before DB commit.
             if secret_file.is_symlink():
@@ -445,7 +617,7 @@ def init():
                     f.write(password + '\n')
                     f.flush()
                     os.fsync(f.fileno())
-            c.execute('INSERT INTO admin VALUES(1,?,?)', ('astral', password_hash(password)))
+            c.execute('INSERT INTO admin VALUES(1,?,?)', (username, password_hash(password)))
             print('Administrator initialized; retrieve the password with the admin-password command.', flush=True)
         # One-time migration of the single-admin row into the accounts model.
         if not c.execute('SELECT 1 FROM accounts').fetchone():
@@ -634,6 +806,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/health' and method in ('GET','HEAD'):
             c.execute('SELECT 1')
             return self.reply(200, {'ok':True, 'version':VERSION})
+        if path == '/api/vpses' and method in ('GET','HEAD'):
+            # Connection details and key material are owner-only; login required.
+            self.require_auth(c)
+            return self.reply(200, {'vpses': [vps_row_out(r) for r in
+                                              c.execute('SELECT * FROM vpses ORDER BY id')]})
         if path == '/api/metrics/snapshot' and method in ('GET','HEAD'):
             return self.reply_bytes(200, collector_get('/snapshot', urlsplit(self.path).query))
         if path == '/api/metrics/history' and method in ('GET','HEAD'):
@@ -873,6 +1050,90 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute('INSERT INTO links('+','.join(clean)+') VALUES('+','.join('?' for _ in clean)+')',tuple(clean.values()))
             c.execute('UPDATE settings SET data=? WHERE id=1',(json.dumps(newsettings,ensure_ascii=False),));c.commit()
             return self.reply(200,{'ok':True,'missingIcons':missing_icons})
+        if path == '/api/vpses/keygen' and method == 'POST':
+            # Drain the request body: an unread body would poison the next
+            # request on this keep-alive connection (parsed as the method line).
+            self.body()
+            return self.reply(200, generate_vps_keypair())
+        m=re.fullmatch(r'/api/vpses(?:/(\d+))?(?:/test)?',path)
+        if m:
+            ident=int(m.group(1)) if m.group(1) else None
+            if path.endswith('/test'):
+                if method!='POST':
+                    raise APIError(405,'不支持此操作')
+                v=self.body()
+                if ident is not None:
+                    row=c.execute('SELECT * FROM vpses WHERE id=?',(ident,)).fetchone()
+                    if not row:
+                        raise APIError(404,'VPS 不存在')
+                    # The collector resolves the stored manifest row itself; no
+                    # need to ship the private key again for this probe.
+                    payload={'id':row['id'],'host':row['host'],'port':row['port'],
+                             'username':row['username']}
+                else:
+                    host=text(v.get('host',''),'主机地址',200,True)
+                    if not VPS_HOST.fullmatch(host):
+                        raise APIError(400,'主机地址格式不正确')
+                    port=v.get('port',22)
+                    if isinstance(port,bool) or not isinstance(port,(int,float)) \
+                            or not float(port).is_integer() or not 1<=int(port)<=65535:
+                        raise APIError(400,'端口应为 1-65535 的整数')
+                    username=text(v.get('username','root'),'用户名',32,True)
+                    if not VPS_USER.fullmatch(username):
+                        raise APIError(400,'用户名格式不正确')
+                    payload={'host':host,'port':int(port),'username':username,
+                             'privateKey':str(v.get('privateKey',''))}
+                status,result=collector_vps_test(payload)
+                return self.reply(status,result)
+            if method=='POST' and ident is None:
+                if c.execute('SELECT count(*) FROM vpses').fetchone()[0]>=VPS_MAX:
+                    raise APIError(400,f'最多配置 {VPS_MAX} 台 VPS')
+                fields=vps_fields(self.body())
+                if c.execute('SELECT 1 FROM vpses WHERE name=?',(fields['name'],)).fetchone():
+                    raise APIError(409,'同名 VPS 已存在')
+                private_key=fields.pop('private_key') or ''
+                public_key=derive_public_key(private_key)
+                now=int(time.time())
+                cur=c.execute('INSERT INTO vpses(name,host,port,username,private_key,public_key,interval,enabled,note,created,updated) '
+                              'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                              (fields['name'],fields['host'],fields['port'],fields['username'],
+                               private_key,public_key,fields['interval'],fields['enabled'],fields['note'],now,now))
+                c.commit()
+                push_vpses(force=True)
+                return self.reply(201,{'ok':True,'id':cur.lastrowid})
+            if ident is None or not c.execute('SELECT 1 FROM vpses WHERE id=?',(ident,)).fetchone():
+                raise APIError(404,'VPS 不存在')
+            if method=='PUT':
+                v=self.body()
+                row=c.execute('SELECT * FROM vpses WHERE id=?',(ident,)).fetchone()
+                # Partial updates merge with the stored row before validation.
+                merged={'name':row['name'],'host':row['host'],'port':row['port'],
+                        'username':row['username'],'interval':row['interval'],
+                        'enabled':bool(row['enabled']),'note':row['note']}
+                for key in tuple(merged):
+                    if key in v:
+                        merged[key]=v[key]
+                fields=vps_fields(merged, existing=row)
+                if c.execute('SELECT 1 FROM vpses WHERE name=? AND id<>?',(fields['name'],ident)).fetchone():
+                    raise APIError(409,'同名 VPS 已存在')
+                private_key=fields.pop('private_key')
+                if private_key is None:
+                    private_key,public_key=row['private_key'],row['public_key']
+                else:
+                    private_key=private_key or ''
+                    public_key=derive_public_key(private_key)
+                c.execute('UPDATE vpses SET name=?,host=?,port=?,username=?,private_key=?,public_key=?,interval=?,enabled=?,note=?,updated=? WHERE id=?',
+                          (fields['name'],fields['host'],fields['port'],fields['username'],
+                           private_key,public_key,fields['interval'],fields['enabled'],fields['note'],int(time.time()),ident))
+                c.commit()
+                push_vpses(force=True)
+                return self.reply(200,{'ok':True})
+            if method=='DELETE':
+                c.execute('DELETE FROM vpses WHERE id=?',(ident,))
+                c.commit()
+                push_vpses(force=True)
+                return self.reply(200,{'ok':True})
+            raise APIError(405,'不支持此操作')
         m=re.fullmatch(r'/api/(links|categories)(?:/(\d+))?',path)
         if not m:
             raise APIError(404,'接口不存在')
@@ -906,7 +1167,7 @@ class Handler(BaseHTTPRequestHandler):
         c.commit();return self.reply(200,{'ok':True})
 
     def static(self,path):
-        if path in ('/','/nav','/admin','/monitor','/nav/','/admin/'):
+        if path in ('/','/nav','/admin','/monitor','/vps','/nav/','/admin/','/monitor/','/vps/'):
             p=STATIC/'index.html'
             content_type='text/html; charset=utf-8'
         elif path.startswith('/assets/'):
@@ -996,13 +1257,20 @@ if __name__=='__main__':
             c.execute('UPDATE accounts SET password=? WHERE id=1',(password_hash(password),))
             c.execute('DELETE FROM sessions WHERE account_id=1');c.commit()
         p=DATA/'initial-admin-password';p.write_text(password+'\n');os.chmod(p,0o600)
-        print('管理员 astral 的新密码：'+password)
+        print('管理员的新密码：'+password)
+    elif cmd=='sync-vpses':
+        if not DB.is_file():
+            raise SystemExit('VPS sync requires an initialized database; start the service first.')
+        if len(sys.argv)>2:
+            raise SystemExit('Usage: app.py sync-vpses')
+        push_vpses(force=True)
+        raise SystemExit(0)
     elif cmd=='add-account':
         try:
             username,password=sys.argv[2],sys.argv[3]
         except IndexError:
             raise SystemExit('Usage: app.py add-account USERNAME PASSWORD')
-        if not re.fullmatch(r'[A-Za-z0-9_.-]{2,40}',username):
+        if not USERNAME.fullmatch(username):
             raise SystemExit('用户名仅限 2-40 位字母、数字、点、下划线、连字符')
         if not 8<=len(password)<=256:
             raise SystemExit('密码至少 8 位')
@@ -1015,6 +1283,8 @@ if __name__=='__main__':
     elif cmd=='serve':
         print('Homehub listening on :8080',flush=True)
         PROBE_SYNC['thread_started'] = True
+        VPS_SYNC['thread_started'] = True
         threading.Thread(target=probe_sync_loop, daemon=True, name='probe-sync').start()
+        threading.Thread(target=vps_sync_loop, daemon=True, name='vps-sync').start()
         Server((os.environ.get('HOMEHUB_BIND','0.0.0.0'),int(os.environ.get('HOMEHUB_PORT','8080'))),Handler).serve_forever()
     else:raise SystemExit('Unknown command')

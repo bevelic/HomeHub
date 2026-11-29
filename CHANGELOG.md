@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.12.0
+
+- 新安装从空导航开始；服务链接由站点所有者在管理后台或 NAS 目录维护。升级保留已入库的服务、分类、账号、收藏及删除记录，不把线上数据带入代码。
+- 正式访问源改从部署环境读取，首个管理员名可在首次初始化时配置；登录表单不再预填用户名。生产部署前须在 NAS 的 Compose 环境中设置 `HOMEHUB_ORIGIN`。
+- 新增 `scripts/release.py ship`：检查并打包已提交版本，快进推送到 `origin/main`，核对提交后再部署。NAS 拒绝把低版本当作普通发布。
+
+## 1.11.0
+
+- 新增「星港」`/vps` 页面：VPS 舰队监控。总览卡片显示每台服务器的在线状态、系统、运行时长、CPU / 内存 / 磁盘 / 网络与 CPU 迷你曲线；点击进入单机详情（六项生命体征 + CPU / 内存 / 网络 / 存储图表 + 系统信息），统计时长与刷新频率独立记忆。免登录访问，与星轨一致。
+- 管理后台新增「VPS 监控」页签：可配置任意多台远端服务器（名称 / 主机 / 端口 / 用户 / 采集间隔 15-3600 秒 / 启用 / 备注 / SSH 私钥），支持一键生成 ed25519 密钥对（公钥展示供追加到服务器 `authorized_keys`）、逐台「测试连接」（经采集器返回身份与耗时）、删除（连带清理采集器侧密钥）。所有接口登录 + CSRF + Origin 门禁；列表响应不回传私钥，只含公钥与 SHA256 指纹。
+- 采集器新增 `vps` 设备类型：门户把舰队清单（含私钥材料）经 compose 内网推送给采集器（`PUT /vpses`，采集器以 root 属主 0600 落盘 `data/collector/vpses.json` 并物化每台密钥到 `vpskeys/<id>.key`），设备管理器对账式增删改（配置变更重建采样线程，删除经 active 标志退出）。每台 VPS 独立 SSH 批量命令只读采集 `/proc` + `df -kP /`（LC_ALL=C）+ 连接跟踪，5s/60s 间隔可配；主机密钥落在独立的 `vps_known_hosts`（TOFU，首次自动记录，之后变更即拒绝）。POST `/vpses/test` 供门户代理连接测试。
+- 星轨设备下拉同步支持 vps 类型（☁ 图标）；`app.py sync-vpses` CLI 手动触发推送。
+- 测试：collector 侧新增解析 / 清单落盘 / 设备管理器对账 / 探活拒绝路径共 12 例；portal 侧新增 CRUD / 门禁 / 脱敏 / 推送代理 / keygen / keep-alive 回归共 6 例；修复 `test_catalog_reload` 超限上传用例在服务端 413-先拒绝后断开时的历史竞态（BrokenPipe，约 10% 概率）。
+- 内置目录 81 → **82 个入口**：新增「视频下载」`website:ytd`（ytd.homehub.stream，yt-dlp 网页下载中心，对照 ddns-go 域名与 1Panel 站点实测补缺）。
+
 ## 1.10.3
 
 - Private Track 分类调整：`fengchao.chat/settings?tab=moviepilot` 由「蜂巢」更名为 **PT人生**（经 `legacy_names` 驱动线上改名），新增 **丰巢论坛**（`https://fengchao.chat/`）；内置目录 80 → 81 个入口。

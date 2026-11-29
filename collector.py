@@ -54,8 +54,17 @@ MAX_TARGETS = 200
 DEVICES_FILE = Path(os.environ.get('HOMEHUB_COLLECTOR_DEVICES', '/data/collector/devices.json'))
 SSH_KEY = Path(os.environ.get('HOMEHUB_COLLECTOR_SSH_KEY', '/data/collector/monitor_ed25519'))
 KNOWN_HOSTS = Path(os.environ.get('HOMEHUB_COLLECTOR_KNOWN_HOSTS', '/data/collector/known_hosts'))
+# VPS fleet: the portal pushes owner-managed entries to PUT /vpses; the
+# collector (running as root with capabilities dropped) persists them itself,
+# because portal-written 0600 files would be unreadable to this process.
+VPS_FILE = Path(os.environ.get('HOMEHUB_COLLECTOR_VPS', '/data/collector/vpses.json'))
+VPS_KEYS_DIR = Path(os.environ.get('HOMEHUB_COLLECTOR_VPS_KEYS', '/data/collector/vpskeys'))
+VPS_KNOWN_HOSTS = Path(os.environ.get('HOMEHUB_COLLECTOR_VPS_KNOWN_HOSTS', '/data/collector/vps_known_hosts'))
+VPS_PROBE_COMMAND = ("echo '---OS'; hostname; uname -r; uname -m; "
+                     ". /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || true")
 SSH_TIMEOUT = 20
-DEVICE_KINDS = ('nas', 'mac', 'openwrt')
+DEVICE_KINDS = ('nas', 'mac', 'openwrt', 'vps')
+DEVICE_NAME = re.compile(r'[A-Za-z0-9_.-]{1,40}')
 # Volumes to report, "container path:display name" pairs, first wins on dupes.
 VOLUMES = []
 for pair in os.environ.get('HOMEHUB_COLLECTOR_VOLUMES', '/host/root:/,/vol1:/vol1,/vol2:/vol2,/vol3:/vol3').split(','):
@@ -863,15 +872,38 @@ OPENWRT_COMMAND = ("echo '---STAT'; cat /proc/stat; echo '---LOAD'; cat /proc/lo
                    "iwinfo $i assoclist 2>/dev/null; done; echo '---FIREWALL'; "
                    "uci show firewall 2>/dev/null; echo '---BOARD'; ubus call system board 2>/dev/null")
 DEVICE_COMMANDS = {'mac': MAC_COMMAND, 'openwrt': OPENWRT_COMMAND}
+# Plain Linux boxes (VPS fleet): proc counters, POSIX df and os-release only.
+# Everything is one read-only batch; no package managers or writable paths.
+VPS_COMMAND = ("echo '---STAT'; cat /proc/stat; echo '---LOAD'; cat /proc/loadavg; "
+               "echo '---MEM'; cat /proc/meminfo; echo '---NET'; cat /proc/net/dev; "
+               "echo '---UP'; cat /proc/uptime; echo '---DISK'; cat /proc/diskstats 2>/dev/null; "
+               "echo '---DF'; LC_ALL=C df -kP /; stat -f -c %T / 2>/dev/null; echo '---TEMP'; "
+               "cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null; echo '---CONN'; "
+               "cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null; "
+               "cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null; echo '---OS'; "
+               "hostname; uname -r; uname -m; "
+               ". /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || true")
+DEVICE_COMMANDS['vps'] = VPS_COMMAND
 
 
-def ssh_run(target, kind, timeout=SSH_TIMEOUT):
-    """One read-only command batch over the dedicated monitor key."""
-    if not SSH_KEY.is_file():
+def ssh_run(target, kind, timeout=SSH_TIMEOUT, key=None, port=None, strict='yes',
+            known_hosts=None):
+    """One read-only command batch over a dedicated key.
+
+    LAN devices pin host keys strictly ('yes') in the shared known_hosts;
+    VPSes use trust-on-first-use ('accept-new') in their own vps_known_hosts
+    file so the first connection enrolls the host key and any later change
+    fails loudly.
+    """
+    key = Path(key) if key else SSH_KEY
+    if not key.is_file():
         raise RuntimeError('monitor SSH key not present')
-    argv = ['ssh', '-i', str(SSH_KEY), '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-            '-o', 'UserKnownHostsFile=' + str(KNOWN_HOSTS), '-o', 'ConnectTimeout=6',
-            '-o', 'PreferredAuthentications=publickey', target, DEVICE_COMMANDS[kind]]
+    argv = ['ssh', '-i', str(key), '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=' + strict,
+            '-o', 'UserKnownHostsFile=' + str(known_hosts or KNOWN_HOSTS),
+            '-o', 'ConnectTimeout=6', '-o', 'PreferredAuthentications=publickey']
+    if port:
+        argv += ['-p', str(int(port))]
+    argv += [target, DEVICE_COMMANDS[kind]]
     result = subprocess.run(argv, capture_output=True, timeout=timeout)
     if result.returncode != 0:
         detail = result.stderr.decode('utf-8', 'replace').strip().splitlines()
@@ -1127,14 +1159,307 @@ def parse_openwrt_report(text):
     return sample
 
 
+def parse_vps_report(text):
+    """Parse the plain-Linux (VPS) one-shot report; same shape as OpenWrt's."""
+    sections = split_markers(text)
+    sample = {'cpu': None, 'cores': None, 'mem': None, 'load': None, 'uptime': None,
+              'net': None, 'net_primary': None, 'io': None, 'vol': None, 'temp': None,
+              'docker': None, 'docker_error': None, 'conntrack': None}
+    stat_lines = sections.get('stat', [])
+    total = cores = None
+    if stat_lines and stat_lines[0].startswith('cpu '):
+        total = [float(x) for x in stat_lines[0].split()[1:]]
+        cores = [[float(x) for x in line.split()[1:]] for line in stat_lines[1:] if line.startswith('cpu')]
+    sample['_cpu_counters'] = (total, cores)
+    load = next(iter(sections.get('load', [])), '')
+    if load:
+        try:
+            fields = load.split()
+            running, total_procs = fields[3].split('/')
+            sample['load'] = {'avg': [null_float(x) for x in fields[:3]], 'running': int(running),
+                              'procs': int(total_procs), 'last_pid': None}
+        except (ValueError, IndexError):
+            pass
+    mem = {}
+    for line in sections.get('mem', []):
+        key, _, rest = line.partition(':')
+        mem[key] = null_float(rest.split()[0]) if rest.split() else None
+    if mem.get('MemTotal'):
+        scale = 1024
+        available = mem.get('MemAvailable') or mem.get('MemFree') or 0
+        sample['mem'] = {'total': mem['MemTotal'] * scale, 'available': available * scale,
+                         'used': (mem['MemTotal'] - available) * scale, 'cached': None,
+                         'swap_total': (mem.get('SwapTotal') or 0) * scale,
+                         'swap_used': ((mem.get('SwapTotal') or 0) - (mem.get('SwapFree') or 0)) * scale}
+    up = next(iter(sections.get('up', [])), '')
+    if up:
+        try:
+            sample['uptime'] = round(float(up.split()[0]))
+        except (ValueError, IndexError):
+            pass
+    df_lines = sections.get('df', [])
+    if len(df_lines) >= 2:
+        fields = df_lines[1].split()
+        # df -kP: Filesystem 1024-blocks Used Available Capacity Mounted-on
+        if len(fields) >= 6 and fields[5] == '/':
+            try:
+                total, used, free = int(fields[1]) * 1024, int(fields[2]) * 1024, int(fields[3]) * 1024
+                fstype = 'unknown'
+                if len(df_lines) >= 3 and df_lines[2].strip():
+                    fstype = df_lines[2].strip().split()[0]
+                sample['vol'] = {'/': {'total': total, 'used': used, 'free': free,
+                                       'device': fields[0], 'fstype': fstype}}
+            except (ValueError, IndexError):
+                pass
+    temp = None
+    for line in sections.get('temp', []):
+        try:
+            value = round(float(line.strip()) / 1000, 1)
+        except ValueError:
+            continue
+        temp = value if temp is None else max(temp, value)
+    if temp is not None:
+        sample['temp'] = {'soc': temp}
+    conn = [one for one in sections.get('conn', []) if one.strip()]
+    if len(conn) >= 2:
+        try:
+            sample['conntrack'] = {'count': int(conn[0]), 'max': int(conn[1])}
+        except ValueError:
+            pass
+    os_lines = [one.strip() for one in sections.get('os', []) if one.strip()]
+    if len(os_lines) >= 3:
+        sample['_identity'] = {'hostname': os_lines[0], 'kernel': os_lines[1],
+                               'arch': os_lines[2], 'os': os_lines[3] if len(os_lines) > 3 else None}
+    disk_lines = sections.get('disk', [])
+    devices = {}
+    for line in disk_lines:
+        parts = line.split()
+        if len(parts) < 14:
+            continue
+        name = parts[2]
+        if re.fullmatch(r'(sd[a-z]+|nvme\d+n\d+|vd[a-z]+|xvd[a-z]+)', name):
+            devices[name] = {'read_sectors': float(parts[5]), 'write_sectors': float(parts[9]),
+                             'io_ticks': float(parts[12])}
+    if devices:
+        sample['_io_counters'] = devices
+    counters = {}
+    for line in sections.get('net', [])[2:]:
+        fields = line.split()
+        if len(fields) < 10 or not fields[0].endswith(':'):
+            continue
+        name = fields[0].rstrip(':')
+        if name in ('lo',) or name.startswith(('veth', 'docker', 'br-')):
+            continue
+        try:
+            counters[name] = {'rx_bytes': float(fields[1]), 'tx_bytes': float(fields[9])}
+        except (ValueError, IndexError):
+            continue
+    sample['_net_counters'] = counters or None
+    return sample
+
+
+# ---- VPS fleet: pushed manifest, key material and identity probes ----------------
+
+VPS_LOCK = threading.Lock()
+
+
+def validate_private_key(value):
+    """Structural OpenSSH/PEM check; returns the normalized key text or ''."""
+    value = str(value or '').strip()
+    if not value:
+        return ''
+    if '\x00' in value or len(value) > 32768:
+        raise ValueError('invalid key')
+    lines = [line for line in value.splitlines() if line.strip()]
+    if (len(lines) < 3 or not lines[0].startswith('-----BEGIN')
+            or 'PRIVATE KEY-----' not in lines[0]
+            or not lines[-1].startswith('-----END')):
+        raise ValueError('invalid key')
+    return '\n'.join(lines) + '\n'
+
+
+def normalize_vps_row(raw):
+    """Validate one pushed VPS row; raises ValueError with a short reason."""
+    if not isinstance(raw, dict):
+        raise ValueError('not an object')
+    ident = raw.get('id')
+    if not isinstance(ident, int) or isinstance(ident, bool) or ident <= 0:
+        raise ValueError('bad id')
+    name = str(raw.get('name', '')).strip()
+    host = str(raw.get('host', '')).strip()
+    username = str(raw.get('username', 'root')).strip()
+    if not DEVICE_NAME.fullmatch(name):
+        raise ValueError('bad name')
+    if not host or len(host) > 200 or any(ch in host for ch in ' \t\r\n@:'):
+        raise ValueError('bad host')
+    if not username or len(username) > 32 or any(ch in username for ch in ' \t\r\n@:'):
+        raise ValueError('bad username')
+    try:
+        port = int(raw.get('port', 22))
+    except (TypeError, ValueError):
+        raise ValueError('bad port')
+    if not 1 <= port <= 65535:
+        raise ValueError('bad port')
+    try:
+        interval = max(15, min(3600, int(raw.get('interval', 60))))
+    except (TypeError, ValueError):
+        raise ValueError('bad interval')
+    try:
+        private_key = validate_private_key(raw.get('privateKey'))
+    except ValueError:
+        raise ValueError('bad private key')
+    keyfile = str(raw.get('keyfile', '')).strip()
+    if keyfile:
+        # Key files must live in the collector's own keys directory.
+        key_path = Path(keyfile)
+        try:
+            if (not key_path.is_absolute()
+                    or key_path.parent.resolve() != VPS_KEYS_DIR.resolve()
+                    or not DEVICE_NAME.fullmatch(key_path.name)):
+                raise ValueError('bad keyfile')
+        except (OSError, ValueError):
+            raise ValueError('bad keyfile')
+    return {'id': ident, 'name': name, 'host': host, 'port': port, 'username': username,
+            'interval': interval, 'enabled': bool(raw.get('enabled', True)),
+            'role': str(raw.get('role', ''))[:60],
+            'privateKey': private_key, 'keyfile': keyfile}
+
+
+def store_vpses(rows):
+    """Persist the pushed manifest (0600) and materialize per-VPS key files."""
+    with VPS_LOCK:
+        VPS_KEYS_DIR.mkdir(mode=0o700, exist_ok=True)
+        manifest, live_ids = [], set()
+        for row in rows:
+            ident = row['id']
+            live_ids.add(ident)
+            keyfile = row['keyfile']
+            if row['privateKey']:
+                keyfile = str(VPS_KEYS_DIR / f'{ident}.key')
+                target = Path(keyfile)
+                if target.is_symlink():
+                    target.unlink()
+                content = row['privateKey'].encode()
+                if not target.is_file() or target.read_bytes() != content:
+                    tmp = VPS_KEYS_DIR / f'.{ident}.key.tmp'
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, 'wb') as stream:
+                        stream.write(content)
+                    os.replace(tmp, target)
+                    tmp.unlink(missing_ok=True)
+            manifest.append({'id': ident, 'name': row['name'], 'host': row['host'],
+                             'port': row['port'], 'username': row['username'],
+                             'keyfile': keyfile, 'interval': row['interval'],
+                             'enabled': row['enabled'], 'role': row['role'],
+                             'privateKey': row['privateKey']})
+        for stray in VPS_KEYS_DIR.glob('*.key'):
+            stem = stray.name[:-4]
+            if stray.name.startswith('.'):
+                continue
+            if stem.isdigit() and int(stem) not in live_ids:
+                stray.unlink(missing_ok=True)
+        tmp = VPS_FILE.parent / ('.vpses-%d.tmp' % int(time.time() * 1000))
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w') as stream:
+                json.dump({'version': 1, 'vpses': manifest}, stream, ensure_ascii=False)
+            os.replace(tmp, VPS_FILE)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return len(manifest)
+
+
+def load_vps_manifest():
+    """Validated rows of the stored manifest, including key material."""
+    try:
+        config = json.loads(VPS_FILE.read_text())
+    except (OSError, ValueError):
+        return []
+    rows = []
+    for raw in config.get('vpses', []) if isinstance(config, dict) else []:
+        try:
+            rows.append(normalize_vps_row(raw))
+        except ValueError:
+            continue
+    return rows
+
+
+def load_vps_config():
+    """Sampler configs derived from the stored manifest (rows must have a key)."""
+    config = []
+    for row in load_vps_manifest():
+        if not row['enabled'] or not row['keyfile']:
+            continue
+        config.append({'name': row['name'], 'kind': 'vps', 'host': row['host'],
+                       'port': row['port'], 'username': row['username'],
+                       'keyfile': row['keyfile'], 'interval': row['interval'],
+                       'enabled': True, 'role': row['role']})
+    return config
+
+
+def vps_ssh_probe(row, timeout=SSH_TIMEOUT):
+    """One identity probe against a VPS row (stored or inline)."""
+    try:
+        private_key = validate_private_key(row.get('privateKey'))
+    except ValueError:
+        return {'ok': False, 'error': '私钥内容无效'}
+    keyfile = row.get('keyfile') or ''
+    temp_key = None
+    try:
+        if private_key:
+            VPS_KEYS_DIR.mkdir(mode=0o700, exist_ok=True)
+            temp_key = VPS_KEYS_DIR / ('.test-' + hashlib.sha256(os.urandom(16)).hexdigest()[:16] + '.key')
+            fd = os.open(temp_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(private_key.encode())
+            keyfile = str(temp_key)
+        elif keyfile and not Path(keyfile).is_file():
+            return {'ok': False, 'error': 'configured key file is missing'}
+        if not keyfile:
+            return {'ok': False, 'error': '尚未配置 SSH 私钥'}
+        argv = ['ssh', '-i', keyfile, '-o', 'BatchMode=yes',
+                '-o', 'StrictHostKeyChecking=accept-new',
+                '-o', 'UserKnownHostsFile=' + str(VPS_KNOWN_HOSTS),
+                '-o', 'ConnectTimeout=6', '-o', 'PreferredAuthentications=publickey',
+                '-p', str(int(row['port'])),
+                f"{row['username']}@{row['host']}", VPS_PROBE_COMMAND]
+        started = time.monotonic()
+        result = subprocess.run(argv, capture_output=True, timeout=timeout)
+        ms = round((time.monotonic() - started) * 1000)
+        if result.returncode != 0:
+            detail = result.stderr.decode('utf-8', 'replace').strip().splitlines()
+            return {'ok': False, 'ms': ms,
+                    'error': detail[-1][:160] if detail else f'ssh exited {result.returncode}'}
+        sections = split_markers(result.stdout.decode('utf-8', 'replace'))
+        os_lines = [one.strip() for one in sections.get('os', []) if one.strip()]
+        identity = {'hostname': os_lines[0] if os_lines else str(row.get('name', '')),
+                    'kernel': os_lines[1] if len(os_lines) > 1 else None,
+                    'arch': os_lines[2] if len(os_lines) > 2 else None,
+                    'os': os_lines[3] if len(os_lines) > 3 else None}
+        return {'ok': True, 'ms': ms, 'identity': identity}
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': '连接超时'}
+    except (OSError, ValueError) as error:
+        return {'ok': False, 'error': type(error).__name__}
+    finally:
+        if temp_key:
+            temp_key.unlink(missing_ok=True)
+
+
 class SshSampler:
     """Polls one remote box over SSH and turns its report into a sample."""
 
-    def __init__(self, device, target, kind, interval):
+    PARSERS = {'mac': parse_mac_report, 'openwrt': parse_openwrt_report, 'vps': parse_vps_report}
+
+    def __init__(self, device, target, kind, interval, key=None, port=None, strict=None):
         self.device = device
         self.target = target
         self.kind = kind
         self.interval = max(10, int(interval))
+        self.key = key
+        self.port = port
+        self.strict = strict or ('accept-new' if kind == 'vps' else 'yes')
+        self.active = True
         self.last = (None, [])
         self.error = '尚未采集'
         self.last_seen = None
@@ -1142,12 +1467,14 @@ class SshSampler:
         self.prev_cpu = None
         self.prev_cores = None
         self.prev_net = {}
+        self.prev_io = {}
         self.lock = threading.Lock()
 
     def sample(self):
         try:
-            raw = ssh_run(self.target, self.kind)
-            parsed = (parse_mac_report if self.kind == 'mac' else parse_openwrt_report)(raw)
+            raw = ssh_run(self.target, self.kind, key=self.key, port=self.port, strict=self.strict,
+                          known_hosts=VPS_KNOWN_HOSTS if self.kind == 'vps' else None)
+            parsed = self.PARSERS[self.kind](raw)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             with self.lock:
                 self.error = str(error)[:160]
@@ -1157,6 +1484,7 @@ class SshSampler:
         counters = parsed.pop('_net_counters', None)
         identity = parsed.pop('_identity', None)
         cpu_counters = parsed.pop('_cpu_counters', (None, None))
+        io_devices = parsed.pop('_io_counters', None)
         total, cores = cpu_counters
 
         def used_fraction(current, before):
@@ -1183,6 +1511,23 @@ class SshSampler:
             sample['cpu'] = parsed.pop('cpu', None)
             sample['cores'] = parsed.pop('cores', None)
         self.prev_cpu, self.prev_cores = total, cores
+        if io_devices:
+            io_result = {}
+            for name, now_c in io_devices.items():
+                before = self.prev_io.get(name)
+                self.prev_io[name] = now_c
+                entry = {'reads': now_c['read_sectors'], 'writes': now_c['write_sectors']}
+                if before:
+                    dt = max(now_c['io_ticks'] - before['io_ticks'], 0) / 1000 or self.interval
+                    entry['r'] = round(max(0.0, (now_c['read_sectors'] - before['read_sectors']) * SECTOR / dt), 0)
+                    entry['w'] = round(max(0.0, (now_c['write_sectors'] - before['write_sectors']) * SECTOR / dt), 0)
+                    entry['util'] = round(min(100.0, 100 * (now_c['io_ticks'] - before['io_ticks']) / (dt * 1000)), 1)
+                else:
+                    entry['r'] = entry['w'] = entry['util'] = None
+                io_result[name] = entry
+            for gone in [key for key in self.prev_io if key not in io_devices]:
+                del self.prev_io[gone]
+            sample['io'] = io_result or None
         net = None
         if counters:
             net = {}
@@ -1236,12 +1581,23 @@ def load_devices_config():
 
 
 class DeviceManager:
-    """Registry of the local sampler plus every SSH-polled device."""
+    """Registry of the local sampler plus every SSH-polled device.
+
+    devices.json (LAN boxes) and vpses.json (owner-managed fleet) are
+    reconciled on every reload(): new entries start a poller thread, changed
+    connection details recreate the sampler, removed entries retire their
+    thread through the sampler's active flag.
+    """
 
     def __init__(self, local_name, local_sampler=None):
         self.entries = {}
         self.local_name = local_name
         self.local_sampler = local_sampler
+
+    @staticmethod
+    def _signature(config):
+        return (config['kind'], config['host'], config.get('port'),
+                config.get('username'), config.get('keyfile', ''))
 
     def reload(self):
         for config in load_devices_config():
@@ -1249,16 +1605,50 @@ class DeviceManager:
                 if config['kind'] == 'nas':
                     self.local_name = config['name']
                 continue
-            entry = self.entries.get(config['name'])
-            if entry and entry['sampler'].kind == config['kind'] and entry['config']['host'] == config['host']:
+            self._apply(config)
+        for config in load_vps_config():
+            if not config['enabled']:
+                continue
+            existing = self.entries.get(config['name'])
+            if existing and existing['config']['kind'] != 'vps':
+                continue  # name collision with a LAN device; devices.json wins
+            self._apply(config)
+        # Retire entries whose config disappeared or was disabled.
+        live = {one['name'] for one in load_devices_config() if one['kind'] != 'nas' and one['host']}
+        live |= {one['name'] for one in load_vps_config() if one['enabled']}
+        for name in [key for key in self.entries if key not in live]:
+            self._retire(name)
+        return self.local_name
+
+    def _apply(self, config):
+        entry = self.entries.get(config['name'])
+        if entry:
+            if self._signature(entry['config']) == self._signature(config):
                 entry['sampler'].interval = max(10, int(config['interval']))
                 entry['config'] = config
-                continue
-            if entry:
-                continue
-            sampler = SshSampler(config['name'], config['host'], config['kind'], config['interval'])
-            self.entries[config['name']] = {'config': config, 'sampler': sampler}
-        return self.local_name
+                return
+            self._retire(config['name'])
+        sampler = SshSampler(config['name'], config['host'], config['kind'], config['interval'],
+                             key=config.get('keyfile') or None, port=config.get('port'),
+                             strict='accept-new' if config['kind'] == 'vps' else 'yes')
+        entry = {'config': config, 'sampler': sampler, 'thread': None}
+        self.entries[config['name']] = entry
+        self._spawn(entry)
+
+    def _retire(self, name):
+        entry = self.entries.pop(name, None)
+        if entry:
+            entry['sampler'].active = False
+
+    def _spawn(self, entry):
+        thread = entry.get('thread')
+        if thread and thread.is_alive():
+            return
+        entry['thread'] = threading.Thread(target=device_loop, args=(entry['sampler'],),
+                                           daemon=True, name='device-' + entry['config']['name'])
+        entry['thread'].start()
+        print(f"Polling {entry['sampler'].kind} device {entry['config']['name']} "
+              f"({entry['config']['host']}) every {entry['sampler'].interval}s", flush=True)
 
     def meta(self):
         now = int(time.time())
@@ -1292,7 +1682,7 @@ DEVICES = None
 
 
 def device_loop(sampler):
-    while True:
+    while sampler.active:
         started = time.monotonic()
         try:
             sampler.sample()
@@ -1366,6 +1756,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         self.handle_request()
 
+    def do_POST(self):
+        self.handle_request()
+
     def handle_request(self):
         try:
             self.connection.settimeout(20)
@@ -1418,6 +1811,42 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(self.rfile.read(length) or b'{}')
                 count = PROBES.set_targets(payload.get('targets', []))
                 return self.reply(200, {'ok': True, 'count': count})
+            if path == '/vpses' and self.command == 'PUT':
+                # Portal pushes the full owner-managed VPS list (incl. key material).
+                length = int(self.headers.get('Content-Length', '0') or 0)
+                if length > 256 * 1024:
+                    return self.reply(413, {'error': 'vpses too large'})
+                payload = json.loads(self.rfile.read(length) or b'{}')
+                rows = []
+                for raw in (payload.get('vpses') or [])[:100]:
+                    try:
+                        rows.append(normalize_vps_row(raw))
+                    except ValueError as error:
+                        return self.reply(400, {'error': f'invalid vps row: {error}'})
+                count = store_vpses(rows)
+                DEVICES.reload()
+                return self.reply(200, {'ok': True, 'count': count})
+            if path == '/vpses/test' and self.command == 'POST':
+                length = int(self.headers.get('Content-Length', '0') or 0)
+                if length > 256 * 1024:
+                    return self.reply(413, {'error': 'payload too large'})
+                payload = json.loads(self.rfile.read(length) or b'{}')
+                ident = payload.get('id')
+                if isinstance(ident, int):
+                    row = next((one for one in load_vps_manifest() if one['id'] == ident), None)
+                    if row is None:
+                        return self.reply(404, {'error': 'vps not found'})
+                else:
+                    row = payload
+                return self.reply(200, vps_ssh_probe(row))
+            if path == '/vpses/reload' and self.command == 'POST':
+                # Drain the body so keep-alive clients never desync, then
+                # re-read the stored manifest without a new push.
+                length = int(self.headers.get('Content-Length', '0') or 0)
+                if length:
+                    self.rfile.read(length)
+                DEVICES.reload()
+                return self.reply(200, {'ok': True, 'devices': len(DEVICES.entries)})
             return self.reply(404, {'error': 'not found'})
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
@@ -1469,18 +1898,10 @@ def collect_loop():
 
 
 def device_supervisor():
-    """Pick up devices.json edits and start pollers for newly added boxes."""
-    started = set()
+    """Pick up devices.json and vpses.json edits; reload manages thread lifecycle."""
     while True:
         try:
             DEVICES.reload()
-            for name, entry in DEVICES.entries.items():
-                if name not in started:
-                    started.add(name)
-                    threading.Thread(target=device_loop, args=(entry['sampler'],),
-                                     daemon=True, name='device-' + name).start()
-                    print(f'Polling {entry["sampler"].kind} device {name} '
-                          f'({entry["config"]["host"]}) every {entry["sampler"].interval}s', flush=True)
         except Exception as error:
             print('Device supervisor failed:', type(error).__name__, flush=True)
         time.sleep(60)

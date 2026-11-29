@@ -296,9 +296,9 @@ class ProberTests(unittest.TestCase):
         try:
             port = server.server_address[1]
             with patch.object(collector, 'PROBE_VIA', f'http://127.0.0.1:{port}'):
-                result = self.prober.probe_once('http://homehub.stream:8443/nav?q=1')
+                result = self.prober.probe_once('http://portal.example.test:8443/nav?q=1')
             self.assertTrue(result['ok'])
-            self.assertEqual(seen['host'], 'homehub.stream:8443')
+            self.assertEqual(seen['host'], 'portal.example.test:8443')
             self.assertEqual(seen['path'], '/nav?q=1')
         finally:
             server.shutdown()
@@ -615,6 +615,238 @@ class CollectorApiTests(unittest.TestCase):
         self.assertEqual(body['sample']['t'], ts)
         self.assertEqual(body['containers'][0]['name'], 'web')
         self.assertEqual(body['tail']['t'], [ts])
+
+
+
+VPS_REPORT = """---STAT
+cpu  100 0 100 700 0 0 0 0 0 0
+cpu0 50 0 50 350 0 0 0 0 0 0
+cpu1 50 0 50 350 0 0 0 0 0 0
+intr 12345 0
+---LOAD
+0.42 0.35 0.30 1/214 4567
+---MEM
+MemTotal:        1924092 kB
+MemFree:          211068 kB
+MemAvailable:    1214712 kB
+Buffers:          112340 kB
+Cached:           731212 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+---NET
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 2203757  12345    0    0    0     0          0         0  2203757  12345    0    0    0     0       0          0
+   eth0: 603531958  456789    0    0    0     0          0         0 574775421  345678    0    0    0     0       0          0
+  veth9a1b2c: 100 1 0 0 0 0 0 0 200 2 0 0 0 0 0 0
+---UP
+84840.25 160000.11
+---DISK
+   8       0 vda 100 0 200 0 5 0 100 0 0 1000 0 0 0 0 0 0
+   8       1 vda1 50 0 100 0 2 0 40 0 0 500 0 0 0 0 0 0
+---DF
+Filesystem     1024-blocks    Used Available Capacity Mounted on
+/dev/vda1          41152812 7123456  31922060    19% /
+overlay
+---TEMP
+---CONN
+2210
+65536
+---OS
+vps-hka
+6.8.0-147-generic
+x86_64
+Ubuntu 24.04 LTS
+"""
+
+
+class VpsParserTests(unittest.TestCase):
+    def test_parse_vps_report(self):
+        sample = collector.parse_vps_report(VPS_REPORT)
+        self.assertIsNone(sample['cpu'])  # counter deltas arrive next round
+        self.assertEqual(len(sample['_cpu_counters'][1]), 2)
+        self.assertEqual(sample['load']['avg'], [0.42, 0.35, 0.3])
+        self.assertEqual(sample['mem']['total'], 1924092 * 1024)
+        self.assertEqual(sample['mem']['available'], 1214712 * 1024)
+        self.assertEqual(sample['uptime'], 84840)
+        self.assertEqual(sample['conntrack'], {'count': 2210, 'max': 65536})
+        self.assertEqual(sorted(sample['_net_counters']), ['eth0'])
+        self.assertEqual(sample['_net_counters']['eth0']['rx_bytes'], 603531958.0)
+        self.assertEqual(sample['_io_counters']['vda']['read_sectors'], 200.0)
+        self.assertNotIn('vda1', sample['_io_counters'])
+        vol = sample['vol']['/']
+        self.assertEqual(vol['total'], 41152812 * 1024)
+        self.assertEqual(vol['used'], 7123456 * 1024)
+        self.assertEqual(vol['free'], 31922060 * 1024)
+        self.assertEqual(vol['fstype'], 'overlay')
+        self.assertEqual(vol['device'], '/dev/vda1')
+        self.assertEqual(sample['_identity']['hostname'], 'vps-hka')
+        self.assertEqual(sample['_identity']['kernel'], '6.8.0-147-generic')
+        self.assertEqual(sample['_identity']['arch'], 'x86_64')
+        self.assertEqual(sample['_identity']['os'], 'Ubuntu 24.04 LTS')
+
+    def test_parse_vps_report_degrades_on_garbage(self):
+        sample = collector.parse_vps_report('---STAT\nbroken\n---MEM\ngarbage\n')
+        self.assertIsNone(sample['_cpu_counters'][0])
+        self.assertIsNone(sample['mem'])
+        self.assertIsNone(sample['load'])
+        self.assertIsNone(sample['_net_counters'])
+        self.assertNotIn('_identity', sample)
+
+
+class VpsStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.vps_file = base / 'collector' / 'vpses.json'
+        self.keys_dir = base / 'collector' / 'vpskeys'
+        self.vps_file.parent.mkdir(parents=True)
+        self.good_key = ('-----BEGIN OPENSSH PRIVATE KEY-----\n'
+                         'b3BlbnNzaC1rZXktdjEAAAAA\n'
+                         '-----END OPENSSH PRIVATE KEY-----\n')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def row(self, **overrides):
+        base = {'id': 1, 'name': 'hka', 'host': '103.38.83.78', 'port': 22,
+                'username': 'root', 'interval': 60, 'enabled': True,
+                'role': '香港', 'privateKey': self.good_key, 'keyfile': ''}
+        base.update(overrides)
+        return base
+
+    def test_normalize_and_store(self):
+        rows = [self.row(), self.row(id=2, name='ecs', host='116.62.189.89', privateKey='', keyfile='')]
+        with patch.object(collector, 'VPS_FILE', self.vps_file), \
+             patch.object(collector, 'VPS_KEYS_DIR', self.keys_dir):
+            count = collector.store_vpses(rows)
+            self.assertEqual(count, 2)
+            manifest = collector.load_vps_manifest()
+            self.assertEqual([one['name'] for one in manifest], ['hka', 'ecs'])
+            self.assertEqual(manifest[0]['keyfile'], str(self.keys_dir / '1.key'))
+            key_file = self.keys_dir / '1.key'
+            self.assertTrue(key_file.is_file())
+            self.assertEqual(key_file.read_bytes().decode(), self.good_key)
+            self.assertEqual(key_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(manifest[1]['keyfile'], '')  # no key material yet
+            configs = collector.load_vps_config()
+            self.assertEqual([one['name'] for one in configs], ['hka'])
+            self.assertEqual(configs[0]['port'], 22)
+            self.assertEqual(configs[0]['keyfile'], str(self.keys_dir / '1.key'))
+
+    def test_store_updates_keys_and_removes_orphans(self):
+        with patch.object(collector, 'VPS_FILE', self.vps_file), \
+             patch.object(collector, 'VPS_KEYS_DIR', self.keys_dir):
+            collector.store_vpses([self.row()])
+            rotated = self.good_key.replace('b3BlbnNzaC1rZXktdjEAAAAA', 'cm90YXRlZC1rZXktY29udGVudA')
+            collector.store_vpses([self.row(privateKey=rotated)])
+            self.assertEqual((self.keys_dir / '1.key').read_text(), rotated)
+            self.assertEqual([one['privateKey'] for one in collector.load_vps_manifest()],
+                             [rotated])
+            # Deleting the row removes its key file and updates the manifest.
+            collector.store_vpses([])
+            self.assertEqual(list(self.keys_dir.glob('*.key')), [])
+            self.assertEqual(collector.load_vps_manifest(), [])
+            self.assertEqual(collector.load_vps_config(), [])
+
+    def test_normalize_rejects_bad_rows(self):
+        cases = [
+            ({'id': 'x'}, 'bad id'),
+            ({'id': 1, 'name': 'bad name!'}, 'bad name'),
+            ({'id': 1, 'name': 'hka', 'host': ''}, 'bad host'),
+            ({'id': 1, 'name': 'hka', 'host': 'h host'}, 'bad host'),
+            ({'id': 1, 'name': 'hka', 'host': 'h', 'username': 'r oot'}, 'bad username'),
+            ({'id': 1, 'name': 'hka', 'host': 'h', 'port': 70000}, 'bad port'),
+            ({'id': 1, 'name': 'hka', 'host': 'h', 'interval': 1}, None),  # clamped, not rejected
+            ({'id': 1, 'name': 'hka', 'host': 'h', 'privateKey': 'junk'}, 'bad private key'),
+            ({'id': 1, 'name': 'hka', 'host': 'h', 'keyfile': '../etc/passwd'}, 'bad keyfile'),
+        ]
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                if expected is None:
+                    row = collector.normalize_vps_row(self.row(**overrides))
+                    self.assertEqual(row['interval'], 15)
+                else:
+                    with self.assertRaises(ValueError) as ctx:
+                        collector.normalize_vps_row(self.row(**overrides))
+                    self.assertIn(expected, str(ctx.exception))
+
+    def test_probe_rejects_bad_key_without_ssh(self):
+        with patch.object(collector, 'VPS_KEYS_DIR', self.keys_dir):
+            result = collector.vps_ssh_probe(self.row(privateKey='not a key'))
+        self.assertFalse(result['ok'])
+        self.assertIn('私钥', result['error'])
+        result = collector.vps_ssh_probe(self.row(privateKey=''))
+        self.assertFalse(result['ok'])
+        self.assertIn('私钥', result['error'])
+
+
+class VpsDeviceManagerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.devices_file = base / 'devices.json'
+        self.vps_file = base / 'collector' / 'vpses.json'
+        self.vps_file.parent.mkdir(parents=True)
+        self.key = ('-----BEGIN OPENSSH PRIVATE KEY-----\n'
+                    'b3BlbnNzaC1rZXktdjEAAAAA\n'
+                    '-----END OPENSSH PRIVATE KEY-----\n')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_vpses(self, rows):
+        self.vps_file.write_text(json.dumps({'version': 1, 'vpses': rows}))
+
+    def vps_row(self, name='hka', host='103.38.83.78'):
+        keyfile = str(self.vps_file.parent / 'vpskeys' / '1.key')
+        return {'id': 1, 'name': name, 'host': host, 'port': 22, 'username': 'root',
+                'interval': 30, 'enabled': True, 'role': '', 'keyfile': keyfile,
+                'privateKey': self.key}
+
+    def test_reload_creates_updates_and_retires(self):
+        manager = collector.DeviceManager('altair')
+        with patch.object(collector, 'DEVICES_FILE', self.devices_file), \
+             patch.object(collector, 'VPS_FILE', self.vps_file), \
+             patch.object(collector, 'VPS_KEYS_DIR', self.vps_file.parent / 'vpskeys'), \
+             patch.object(collector, 'ssh_run', lambda *a, **k: ''):
+            self.write_vpses([self.vps_row()])
+            manager.reload()
+            self.assertIn('hka', manager.entries)
+            entry = manager.entries['hka']
+            self.assertEqual(entry['sampler'].kind, 'vps')
+            self.assertEqual(entry['sampler'].interval, 30)
+            self.assertTrue(entry['sampler'].active)
+            # Interval-only change keeps the sampler alive.
+            self.write_vpses([dict(self.vps_row(), interval=45)])
+            manager.reload()
+            self.assertIs(manager.entries['hka']['sampler'], entry['sampler'])
+            self.assertEqual(entry['sampler'].interval, 45)
+            # Host change recreates the sampler and retires the old thread.
+            self.write_vpses([dict(self.vps_row(), host='103.38.83.79')])
+            manager.reload()
+            self.assertIsNot(manager.entries['hka']['sampler'], entry['sampler'])
+            self.assertFalse(entry['sampler'].active)
+            # Removing the row retires the poller.
+            self.write_vpses([])
+            manager.reload()
+            self.assertNotIn('hka', manager.entries)
+            self.assertFalse(entry['sampler'].active)
+            # A disabled row never polls.
+            self.write_vpses([dict(self.vps_row(), enabled=False)])
+            manager.reload()
+            self.assertNotIn('hka', manager.entries)
+
+    def test_name_collision_with_lan_device_wins_for_devices_json(self):
+        manager = collector.DeviceManager('altair')
+        self.devices_file.write_text(json.dumps({'devices': [
+            {'name': 'hka', 'kind': 'mac', 'host': 'nora@10.0.1.8', 'role': 'Mac', 'interval': 15}]}))
+        with patch.object(collector, 'DEVICES_FILE', self.devices_file), \
+             patch.object(collector, 'VPS_FILE', self.vps_file), \
+             patch.object(collector, 'ssh_run', lambda *a, **k: ''):
+            self.write_vpses([self.vps_row(name='hka')])
+            manager.reload()
+            self.assertEqual(manager.entries['hka']['sampler'].kind, 'mac')
 
 
 if __name__ == '__main__':

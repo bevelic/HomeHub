@@ -8,9 +8,10 @@
 - **门户首页** `/`：氛围入口，背景音乐、静谧模式、置顶服务。
 - **星图导航** `/nav`：全部服务入口，分类、搜索（名称/说明/别名）、收藏、网格/列表视图。
 - **星轨观测** `/monitor`：免登录的系统观测台，实时指标、历史图表、容器详情、服务探活。
+- **星港舰队** `/vps`：免登录的 VPS 监控台，舰队总览卡片与单机详情（CPU / 内存 / 网络 / 存储图表），由管理后台统一配置。
 - **管理后台** `/admin`：服务与分类管理、站点设置、账户与备份、目录热加载。
 
-内置目录 **49 个服务入口**（2026-10-30 对照 26 个容器、27 个反向代理站点与 40 个飞牛应用逐一实测校准），覆盖影音、音乐、文件、生活、下载、系统管理与家庭应用七个分类；每张卡片按地址类型显示 **内**（家庭 LAN）/ **IP**（其它直连地址）/ **公**（公网域名）徽标，依赖飞牛桌面的应用显示「飞牛启动」说明而不是伪造启动票据。
+新安装提供通用分类，导航默认留空，可在管理后台添加入口或导入目录。每张卡片按地址类型显示 **内**（家庭 LAN）/ **IP**（其它直连地址）/ **公**（公网域名）徽标，依赖飞牛桌面的应用显示「飞牛启动」说明。
 
 ---
 
@@ -33,13 +34,14 @@
 
 ## 功能特性
 
-- **四页面结构**：门户、星图导航、星轨观测、管理后台；站内用 History API 无刷新切换，外部服务在新标签页打开。
-- **导航体验**：七个分类、全文搜索、收藏（登录后云端同步，未登录走浏览器本地偏好）、网格/列表切换、地址类型筛选、手机端三列紧凑布局。
+- **五页面结构**：门户、星图导航、星轨观测、星港舰队、管理后台；站内用 History API 无刷新切换，外部服务在新标签页打开。
+- **导航体验**：可配置分类、全文搜索、收藏（登录后云端同步，未登录走浏览器本地偏好）、网格/列表切换、地址类型筛选、手机端三列紧凑布局。
 - **多账户**：管理员 + 成员账户；登录后的收藏、显示名称、音乐偏好（自动播放/音量/静音）按账户保存在服务端。
 - **背景音乐**：默认内置 48 秒自制合成氛围音「无界」；支持上传 MP3/OGG/WAV/M4A/OPUS（≤25 MiB）或填 HTTPS 音源；带内容版本号的播放地址避免缓存；尊重浏览器自动播放策略。
 - **图标系统**：每个入口可用内置符号、官方品牌图标（随仓库分发）、上传图片或远程抓取并缓存到本站；内容哈希去重，SSRF/路径防护齐全。
 - **目录热加载**：NAS 侧放置可选的 `data/seed.json` 覆盖文件即可增补服务，保存后约 1 秒自动生效，不必重新构建镜像。
-- **星轨观测**：随镜像附带的 `collector` 采集器每 5 秒读取 /proc、挂载的 /sys、只读卷 statfs 与本机 Docker socket，并按 `data/collector/devices.json` 声明的清单经专用 SSH 密钥拉取局域网其它设备（Mac mini、OpenWrt 路由器）；门户免登录代理其快照与历史接口，页面按设备类型切换展示。1 小时细粒度留在内存，分钟级归档（系统 14 天、探活 3 天）落在 `data/collector/`，超期自动清理；容器列表来自 Docker 实时发现，新容器零配置出现，探活目标由目录自动同步。
+- **星轨观测**：随镜像附带的 `collector` 采集器每 5 秒读取 /proc、挂载的 /sys、只读卷 statfs 与本机 Docker socket，并按 `data/collector/devices.json` 声明的清单经专用 SSH 密钥拉取局域网其它设备（Mac mini、OpenWrt 路由器）；门户免登录代理其快照与历史接口，页面按设备类型切换展示。
+- **星港舰队**：管理后台「VPS 监控」页签可配置任意多台远端服务器（主机 / 端口 / 用户 / SSH 私钥 / 采集间隔，可一键生成密钥对、测试连接）；配置经 compose 内网推送给采集器，采集器以专用密钥每台独立 SSH 轮询 `/proc`（含根分区 df 与连接跟踪），主机密钥首次连接自动记录（TOFU），之后任何变更都会被拒绝。私钥仅存本站数据库与采集器私有目录，不出现在导出备份中。1 小时细粒度留在内存，分钟级归档（系统 14 天、探活 3 天）落在 `data/collector/`，超期自动清理；容器列表来自 Docker 实时发现，新容器零配置出现，探活目标由目录自动同步。
 - **安全边界**：Secure/HttpOnly/SameSite=Strict Cookie、CSRF 与 Origin 校验、只读容器根文件系统、drop 全部 capabilities、no-new-privileges、CPU/内存/PID 限额、SQLite WAL；登录口令使用哈希存储，初始密码只落在数据目录且修改后即删除。
 
 ## 快速开始
@@ -49,11 +51,11 @@
 ```sh
 git clone https://github.com/astralwaveorg/HomeHub.git
 cd HomeHub
-cp .env.example .env        # 按需修改 HOMEHUB_ORIGIN 等；不改也能跑
+cp .env.example .env        # 适用本机 HTTP 预览
 docker compose up -d --build
 ```
 
-启动后访问 `http://127.0.0.1:48080`。compose 默认把端口绑定在**仅回环**地址并假定前面有 HTTPS 反向代理；首次访问前请把 `.env` 里的 `HOMEHUB_ORIGIN` 改成你实际使用的对外源。
+启动后访问 `http://127.0.0.1:48080`。Compose 把端口绑定在**仅回环**地址。正式部署时，在 NAS 的 `.env` 中填写对外 HTTPS 源（含非标准端口），并把 `HOMEHUB_COOKIE_SECURE` 设为 `true`。
 
 ### 方式二：直接运行（开发/预览）
 
@@ -68,7 +70,7 @@ python3 app.py
 
 ### 首次登录
 
-首次启动时，服务自动创建管理员账户 **`astral`**，并生成一份随机初始密码写入数据目录：
+首次启动时，服务创建管理员账户（默认 **`admin`**，可用 `HOMEHUB_ADMIN_USER` 指定），并生成随机初始密码写入数据目录：
 
 ```sh
 # 容器方式
@@ -86,8 +88,10 @@ python3 app.py admin-password
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `HOMEHUB_ORIGIN` | compose 中为实际对外源 | 浏览器访问的对外源（scheme+域名+端口），跨站防护基线，必须与地址栏完全一致 |
+| `HOMEHUB_ORIGIN` | Compose 必填，直接运行默认为本机 `:8080` | 浏览器登录使用的源（协议、域名、端口），必须与地址栏完全一致 |
 | `HOMEHUB_COOKIE_SECURE` | `true` | Secure Cookie；仅 HTTP 本地预览时允许 `false` |
+| `HOMEHUB_ADMIN_USER` | `admin` | 仅用于初始化首个管理员，已有账户不受影响 |
+| `HOMEHUB_COLLECTOR_PROBE_VIA` | 留空 | 可选的统一探活代理源；留空时按服务地址探测 |
 | `HOMEHUB_DATA` | `/data`（容器） | 数据目录：SQLite、初始密码文件、上传的音乐与图标 |
 | `HOMEHUB_BIND` / `HOMEHUB_PORT` | `0.0.0.0` / `8080` | 直接运行 `app.py` 时的监听地址/端口 |
 | `HOMEHUB_IMAGE` | `homehub-portal:1.8.0` | Compose 镜像标签；发布工具会固定为 `<版本>-<Git commit>` 不可变标签 |
@@ -103,29 +107,26 @@ python3 app.py admin-password
 | Compose 项目根 | NAS `/vol1/1000/docker/homehub/`（堆栈目录，不是 Docker 引擎数据目录） |
 | 持久化数据 | `<项目根>/data/`：`homehub.db`（SQLite WAL）+ `media/`（音乐与图标库）；属主 `1000:1000`、权限 `700` |
 | 应用端口 | **仅回环** `127.0.0.1:48080` → 容器 `8080`；容器只读根、UID/GID 1000、0.75 CPU / 256 MiB / 128 PIDs |
-| HTTPS 入口 | `https://homehub.stream:8443`，由 1Panel OpenResty 反代到 `127.0.0.1:48080`；证书在反代层，应用不持有证书 |
+| 正式 HTTPS 入口 | 此实例使用 `https://homehub.stream:8443`。家庭网络直连 NAS，外网需可用 IPv6。登录与管理使用此入口 |
+| 分享 HTTPS 入口 | 此实例使用 `https://home4.homehub.stream`。兼容仅 IPv4 的外网，默认 443 经 Cloudflare Tunnel，可浏览公开内容 |
+| 反代 | 两个入口均由 OpenResty 转发到 `127.0.0.1:48080`。应用的登录源在 NAS 的 `.env` 配置 |
 | 发布备份 | `<项目根>/backups/<UTC时间戳>-<随机>/`（仅存 NAS，含敏感数据，权限 0700） |
 | 发布记录 | `<项目根>/releases/current.json`（当前版本、镜像、回滚点） |
 
+正式地址须写全 `:8443`。星图里的家庭站点同样使用各自的正式地址。给仅有 IPv4 的访客分享某个站点时，发送《家庭网站访问手册》里的该站分享地址。
+
 ### 标准发布流程（scripts/release.py）
 
-发布工具在本地打包**已提交的干净源码**（`git archive`，可复现字节与 SHA256），通过严格主机键校验的 SSH 上传，在 NAS 端完成一个带自动回滚的事务：
+检查并提交代码后，用 `ship` 打包干净提交、推送到 `origin/main`，核对远端提交再部署：
 
 ```sh
-# 0. 本地检查通过、工作区干净、变更已提交
-python3 scripts/check.py
-
-# 1. 打包（输出 manifest 路径）
-python3 scripts/release.py package --output /tmp/homehub-release
-
-# 2. 预演（不连接 NAS）
-python3 scripts/release.py deploy --manifest /tmp/homehub-release/<manifest>.tar.json --dry-run
-
-# 3. 正式发布（默认 host=root@10.0.1.2，public-url=https://homehub.stream:8443）
-python3 scripts/release.py deploy --manifest /tmp/homehub-release/<manifest>.tar.json
+export HOMEHUB_SSH_HOST=nas
+export HOMEHUB_PUBLIC_URL=https://homehub.stream:8443
+python3 scripts/release.py ship --dry-run  # 可选，不推送或连接 NAS
+python3 scripts/release.py ship
 ```
 
-部署事务依次执行：校验 SHA256 → 锁定部署 → 构建不可变镜像 `homehub-portal:<版本>-<提交>` → 在线备份 SQLite/媒体/旧源码 → 仅停止 homehub → 原子替换白名单内源码文件 → 以固定镜像重建容器 → 后端与公网健康检查（版本号必须匹配）→ 执行 `sync-catalog` → 复检 → 写入发布记录。**任何一步失败都会自动回滚代码与镜像**（数据库与媒体不参与回滚，用户数据无损）。
+NAS 校验 SHA256，锁定发布，构建镜像，然后在 NAS 上备份 SQLite、媒体及旧源码。只有 HomeHub 门户和采集器会重建。发布检查回环入口、正式 HTTPS 入口和采集器；失败时尝试恢复代码和镜像，保留数据库与媒体。
 
 代码回退（保留数据）：
 
@@ -147,18 +148,18 @@ python3 scripts/release.py rollback --backup <备份名>
 
 目录 = 分类 + 服务入口，来源有三层，按 `catalog_key` 稳定标识合并：
 
-1. **镜像内置目录** [`seed.json`](seed.json)：49 个默认入口，随版本发布。
+1. **镜像初始配置** [`seed.json`](seed.json)：只有通用分类和站点初始设置，没有实际入口。
 2. **NAS 覆盖文件** `data/seed.json`（可选）：只写要新增/修正的条目即可，保存后约 1 秒热生效；也可在管理后台上传。详见 [docs/catalog.md](docs/catalog.md)。
 3. **管理后台的手工编辑**：改名、改地址、排序、置顶、公开/私密、删除。
 
 同步语义是**增量且尊重所有者**：发布时的 `sync-catalog` 只新增缺失的默认项、按 `legacy_names` 完成改名；已有的名称、地址、图标、可见性与**主动删除**（墓碑记录在 `catalog_registry`，防止复活）永不被覆盖。目录迁移保持向后兼容旧镜像；回退代码不会撤销一次成功的目录变更。
 
-新条目约定：`catalog_key` 不可变（如 `website:song`、`app:beets`、`fnos:tailscale`）；依赖 fnOS 启动票据的飞牛应用使用 `launch_mode=fnos`，卡片展示桌面启动指引，**绝不伪造 token 或绕过鉴权**；数据库/API/数据端口不录入口。
+新条目约定：`catalog_key` 不可变；依赖 fnOS 启动票据的飞牛应用使用 `launch_mode=fnos`，卡片展示桌面启动指引；数据库/API/数据端口不录入口。
 
 ## 账户与密码
 
-- 管理员 `astral` 由首次启动自动创建；`python /app/app.py add-account <用户名> <密码>` 可添加与管理员同权的成员账户。
-- 忘记密码：NAS 管理员执行 `docker exec homehub python /app/app.py reset-password`，为 astral 生成新随机密码并注销其全部会话（不影响其它账户）。
+- `python /app/app.py add-account <用户名> <密码>` 可添加与管理员同权的成员账户。
+- 忘记密码：NAS 管理员执行 `docker exec homehub python /app/app.py reset-password`，为首个管理员生成新随机密码并注销其全部会话（不影响其它账户）。
 - 密码只存哈希；初始密码文件在首次改密后删除。
 
 ## 背景音乐
@@ -205,9 +206,9 @@ npx --yes prettier@3.6.2 --write static/app.js static/styles.css static/index.ht
 ```
 ├── app.py               # HTTP 服务与全部 API（Python 标准库）
 ├── catalog.py           # 目录合并/同步/墓碑逻辑
-├── collector.py         # 星轨采集器（/proc、/sys、Docker、探活、时序归档）
+├── collector.py         # 星轨/星港采集器（/proc、/sys、Docker、SSH 设备与 VPS、探活、时序归档）
 ├── icon_library.py      # 图标上传/抓取/校验/去重
-├── seed.json            # 内置默认目录（49 入口 / 7 分类）
+├── seed.json            # 通用分类与站点初始设置
 ├── compose.yaml         # 生产 Compose（只读根、资源限额、仅回环端口）
 ├── Dockerfile           # digest 固定的 python:3.12-alpine，内置健康检查
 ├── .env.example         # 环境变量示例（复制为 .env 使用）

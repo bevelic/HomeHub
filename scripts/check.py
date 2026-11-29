@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def catalog_check(root=ROOT):
     seed = json.loads((root / 'seed.json').read_text())
+    if seed['links']:
+        raise ValueError('Bundled seed.json must not contain service entries; use the site catalog')
     categories = seed['categories']
     ids = [c['id'] for c in categories]
     if len(ids) != len(set(ids)):

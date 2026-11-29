@@ -4,10 +4,10 @@ Home Hub 的服务目录有两个来源：
 
 | 来源 | 路径 | 谁维护 | 何时变化 |
 | --- | --- | --- | --- |
-| 内置目录 | 镜像内 `/app/seed.json`（随版本发布） | 发布流程 | 新版本上线时 |
+| 初始配置 | 镜像内 `/app/seed.json`（通用分类和站点初始设置） | 发布流程 | 新版本上线时 |
 | 覆盖目录 | NAS `data/seed.json`（容器 `/data/seed.json`，可选） | 站点所有者 | 随时，无需发布 |
 
-最终目录 = 内置目录 **合并** 覆盖目录（按键 `catalog_key`，覆盖目录优先），再同步进 SQLite。
+实际服务入口保存在 SQLite，日常在管理后台编辑；要批量添加时，把 `data/seed.json` 与通用配置按 `catalog_key` 合并，再增量同步入库。新安装没有默认服务卡片；旧版本的已入库链接在升级时保留。
 
 ## 覆盖文件长什么样
 
@@ -22,7 +22,7 @@ Home Hub 的服务目录有两个来源：
       "catalog_key": "website:newthing",
       "category_key": "category:music",
       "name": "新服务",
-      "url": "https://new.homehub.stream:8443/",
+      "url": "https://new.example.test:8443/",
       "description": "一句话说明",
       "icon": "music",
       "visibility": "public",

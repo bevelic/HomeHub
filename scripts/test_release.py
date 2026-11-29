@@ -80,14 +80,29 @@ class ReleaseTests(unittest.TestCase):
                 self.assertNotIn('data/homehub.db', tf.getnames())
                 self.assertNotIn('tests/screenshots/a.png', tf.getnames())
             release.transport(path)
-            result = subprocess.run(['python3', str(ROOT / 'scripts/release.py'), 'deploy', '--manifest', str(path), '--dry-run'], capture_output=True, text=True, check=True)
+            options = ['--host', 'fixture', '--public-url', 'https://portal.example.test', '--dry-run']
+            result = subprocess.run(['python3', str(ROOT / 'scripts/release.py'), 'deploy', '--manifest', str(path), *options], capture_output=True, text=True, check=True)
             self.assertIn('DRY RUN: no SSH', result.stdout)
-            rollback = subprocess.run(['python3', str(ROOT / 'scripts/release.py'), 'rollback', '--backup', '20260101T010101Z-12345678', '--dry-run'], capture_output=True, text=True, check=True)
+            rollback = subprocess.run(['python3', str(ROOT / 'scripts/release.py'), 'rollback', '--backup', '20260101T010101Z-12345678', *options], capture_output=True, text=True, check=True)
             self.assertIn('live data retained', rollback.stdout)
             path.with_name(json.loads(path.read_text())['archive']).write_bytes(b'corrupted')
             with self.assertRaises(ValueError): release.transport(path)
             (root / 'app.py').write_text('dirty')
             with self.assertRaises(ValueError): release.package(out, root)
+
+    def test_ship_stops_if_push_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'manifest.json'
+            path.write_text(json.dumps({'revision': 'a' * 40}))
+            with patch.object(release, 'check_source'), patch.object(release, 'package', return_value=path), \
+                    patch.object(release, 'deploy_manifest') as deploy, \
+                    patch.object(release, 'push_main', side_effect=ValueError('rejected')) as push:
+                release.ship('fixture', 'https://portal.example.test', dry_run=True)
+                push.assert_not_called()
+                deploy.reset_mock()
+                with self.assertRaisesRegex(ValueError, 'rejected'):
+                    release.ship('fixture', 'https://portal.example.test')
+                deploy.assert_called_once_with(path, 'fixture', 'https://portal.example.test', dry_run=True)
 
     def test_symlink_archive_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -104,6 +119,19 @@ class ReleaseTests(unittest.TestCase):
 
 
 class RemoteTransactionTests(unittest.TestCase):
+    def test_versions_cannot_go_backwards_on_normal_deploy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            current = root / 'releases/current.json'
+            current.parent.mkdir()
+            current.write_text(json.dumps({'revision': 'a' * 40, 'version': '1.11.0'}))
+            with patch.object(remote, 'ROOT', root):
+                remote.check_release_version('1.11.0', 'a' * 40)
+                remote.check_release_version('1.12.0', 'b' * 40)
+                for version in ('1.9.0', '1.11.0'):
+                    with self.assertRaises(ValueError):
+                        remote.check_release_version(version, 'b' * 40)
+
     def test_online_backup_and_exclusive_lock(self):
         import sqlite3
         with tempfile.TemporaryDirectory() as tmp:

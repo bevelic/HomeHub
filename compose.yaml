@@ -14,9 +14,10 @@ services:
       - "127.0.0.1:48080:8080"
     environment:
       # 必须与浏览器实际访问的对外源（scheme + 域名 + 端口）完全一致，用于跨站防护。
-      HOMEHUB_ORIGIN: ${HOMEHUB_ORIGIN:-https://homehub.stream:8443}
+      HOMEHUB_ORIGIN: ${HOMEHUB_ORIGIN:?Set HOMEHUB_ORIGIN in .env}
       # 生产必须为 true（Secure Cookie）。仅 HTTP 本地预览时可置 false。
       HOMEHUB_COOKIE_SECURE: ${HOMEHUB_COOKIE_SECURE:-true}
+      HOMEHUB_ADMIN_USER: ${HOMEHUB_ADMIN_USER:-admin}
       HOMEHUB_DATA: /data
     volumes:
       - ./data:/data
@@ -53,8 +54,8 @@ services:
       start_period: 20s
       retries: 3
     environment:
-      # 公网域名在 NAT 回环下往往探测失败；改走内网反代入口并保留原 Host 头。
-      HOMEHUB_COLLECTOR_PROBE_VIA: 10.0.1.2:8443
+      # 缺省按服务 URL 直接探测；只有明确需要统一反代时才设置代理源。
+      HOMEHUB_COLLECTOR_PROBE_VIA: ${HOMEHUB_COLLECTOR_PROBE_VIA:-}
     volumes:
       # /sys/fs/cgroup 的只读 bind mount 直接暴露宿主 cgroup 树（bind 在宿主侧
       # 解析路径，与容器自身的 cgroup namespace 无关），无需 cgroupns: host。

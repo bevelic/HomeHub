@@ -6,6 +6,7 @@ import http.client
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 import tempfile
@@ -15,20 +16,21 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-SEED = json.loads((ROOT/'seed.json').read_text())
+SEED = json.loads((ROOT/'tests/fixtures/catalog-configured.json').read_text())
 
 class AppTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix='homehub-tests-')
         os.environ['HOMEHUB_DATA'] = cls.temp.name
-        os.environ['HOMEHUB_ORIGIN'] = 'https://homehub.stream:8443'
+        os.environ['HOMEHUB_ORIGIN'] = 'https://example.test:8443'
         os.environ['HOMEHUB_COOKIE_SECURE'] = 'true'
         # 指向必被拒绝的回环端口：503 用例不再依赖对 'collector' 的 DNS 解析。
         os.environ['HOMEHUB_COLLECTOR'] = 'http://127.0.0.1:1'
         spec = importlib.util.spec_from_file_location('homehub_under_test', ROOT/'app.py')
         cls.app = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.app)
+        (Path(cls.temp.name) / 'seed.json').write_text(json.dumps(SEED))
         cls.app.init()
         cls.password = (Path(cls.temp.name)/'initial-admin-password').read_text().strip()
         cls.server = cls.app.Server(('127.0.0.1',0), cls.app.Handler)
@@ -41,7 +43,7 @@ class AppTests(unittest.TestCase):
         cls.server.server_close()
         cls.temp.cleanup()
 
-    def request(self, method, path, data=None, cookie=None, csrf=None, origin='https://homehub.stream:8443', headers=None, raw=False):
+    def request(self, method, path, data=None, cookie=None, csrf=None, origin='https://example.test:8443', headers=None, raw=False):
         h = {'Origin':origin} if origin else {}
         if cookie:h['Cookie']=cookie
         if csrf:h['X-CSRF-Token']=csrf
@@ -57,7 +59,7 @@ class AppTests(unittest.TestCase):
         return status,body,hs
 
     def login(self):
-        status,d,h=self.request('POST','/api/login',{'username':'astral','password':self.password})
+        status,d,h=self.request('POST','/api/login',{'username':'admin','password':self.password})
         self.assertEqual(status,200,d)
         cookie=h['Set-Cookie'].split(';')[0]
         return cookie,d['csrf']
@@ -318,7 +320,7 @@ class AppTests(unittest.TestCase):
                 self.app.DATA,self.app.DB=old_data,old_db
 
     def test_05_cookie_and_logout(self):
-        status,d,h=self.request('POST','/api/login',{'username':'astral','password':self.password})
+        status,d,h=self.request('POST','/api/login',{'username':'admin','password':self.password})
         cookie=h['Set-Cookie'].split(';')[0]
         for flag in ['HttpOnly','SameSite=Strict','Secure','Path=/']:
             self.assertIn(flag,h['Set-Cookie'])
@@ -374,5 +376,214 @@ class AppTests(unittest.TestCase):
         finally:
             self.app.COLLECTOR=old
             server.shutdown();server.server_close()
+
+class VpsApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix='homehub-vps-tests-')
+        os.environ['HOMEHUB_DATA'] = cls.temp.name
+        os.environ['HOMEHUB_ORIGIN'] = 'https://example.test:8443'
+        os.environ['HOMEHUB_COOKIE_SECURE'] = 'true'
+        os.environ['HOMEHUB_COLLECTOR'] = 'http://127.0.0.1:1'
+        spec = importlib.util.spec_from_file_location('homehub_vps_under_test', ROOT/'app.py')
+        cls.app = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.app)
+        cls.app.init()
+        cls.password = (Path(cls.temp.name)/'initial-admin-password').read_text().strip()
+        cls.server = cls.app.Server(('127.0.0.1',0), cls.app.Handler)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever,daemon=True).start()
+        key_path = Path(cls.temp.name) / 'test_ed25519'
+        subprocess.run(['ssh-keygen', '-t', 'ed25519', '-N', '', '-C', 'test',
+                        '-f', str(key_path)], check=True, capture_output=True)
+        cls.valid_key = key_path.read_text()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.temp.cleanup()
+
+    def request(self, method, path, data=None, cookie=None, csrf=None, headers=None):
+        h = {'Origin': 'https://example.test:8443'}
+        if cookie:h['Cookie']=cookie
+        if csrf:h['X-CSRF-Token']=csrf
+        h.update(headers or {})
+        b = json.dumps(data).encode() if data is not None else None
+        if b is not None:h['Content-Type']='application/json'
+        conn=http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        conn.request(method,path,body=b,headers=h)
+        r=conn.getresponse();body=r.read();status=r.status
+        conn.close()
+        try:body=json.loads(body)
+        except (ValueError,UnicodeError):pass
+        return status,body
+
+    def login(self):
+        status,d,h=self.request3('POST','/api/login',{'username':'admin','password':self.password})
+        return h['Set-Cookie'].split(';')[0],d['csrf']
+
+    def request3(self, method, path, data=None, cookie=None, csrf=None, headers=None):
+        """Same as request() but returns response headers (login needs Set-Cookie)."""
+        h = {'Origin': 'https://example.test:8443'}
+        if cookie:h['Cookie']=cookie
+        if csrf:h['X-CSRF-Token']=csrf
+        h.update(headers or {})
+        b = json.dumps(data).encode() if data is not None else None
+        if b is not None:h['Content-Type']='application/json'
+        conn=http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        conn.request(method,path,body=b,headers=h)
+        r=conn.getresponse();body=r.read();hs=dict(r.getheaders());status=r.status
+        conn.close()
+        try:body=json.loads(body)
+        except (ValueError,UnicodeError):pass
+        return status,body,hs
+
+    def payload(self, **overrides):
+        base={'name':'hka','host':'103.38.83.78','port':22,'username':'root',
+              'interval':60,'enabled':True,'note':'香港','privateKey':self.valid_key}
+        base.update(overrides)
+        return {k:v for k,v in base.items() if v is not None}
+
+    def test_01_vps_requires_auth_and_csrf(self):
+        self.assertEqual(self.request('GET','/api/vpses')[0],401)
+        cookie,csrf=self.login()
+        self.assertEqual(self.request('POST','/api/vpses',self.payload(),cookie)[0],403)
+        self.assertEqual(self.request('DELETE','/api/vpses/1',cookie=cookie)[0],403)
+        self.assertEqual(self.request('GET','/api/vpses',cookie=cookie)[1],{'vpses':[]})
+
+    def test_02_vps_crud_validation_and_masking(self):
+        cookie,csrf=self.login()
+        for bad,why in [
+            (self.payload(name='坏名字'),'name'),
+            (self.payload(host='bad host'),'host'),
+            (self.payload(host='user@example.com'),'host'),
+            (self.payload(port=0),'port'),
+            (self.payload(port='22'),'port'),
+            (self.payload(username='r oot'),'username'),
+            (self.payload(interval=1),'interval'),
+            (self.payload(privateKey='junk'),'key'),
+        ]:
+            with self.subTest(why=why):
+                self.assertEqual(self.request('POST','/api/vpses',bad,cookie,csrf)[0],400)
+        status,created=self.request('POST','/api/vpses',self.payload(),cookie,csrf)
+        self.assertEqual(status,201,created)
+        ident=created['id']
+        try:
+            self.assertEqual(self.request('POST','/api/vpses',self.payload(name='hka'),cookie,csrf)[0],409)
+            status,listed=self.request('GET','/api/vpses',cookie=cookie)
+            self.assertEqual(status,200)
+            self.assertEqual(len(listed['vpses']),1)
+            row=listed['vpses'][0]
+            self.assertTrue(row['hasKey'])
+            self.assertTrue(row['publicKey'].startswith('ssh-'))
+            self.assertTrue(row['fingerprint'].startswith('SHA256:'))
+            raw=json.dumps(listed)
+            self.assertNotIn('private_key',raw)
+            self.assertNotIn('privateKey',raw)
+            self.assertNotIn('BEGIN OPENSSH',raw)
+            status,_=self.request('PUT',f'/api/vpses/{ident}',{'note':'新备注','interval':120},cookie,csrf)
+            self.assertEqual(status,200)
+            status,listed=self.request('GET','/api/vpses',cookie=cookie)
+            row=listed['vpses'][0]
+            self.assertEqual(row['note'],'新备注')
+            self.assertEqual(row['interval'],120)
+            self.assertTrue(row['hasKey'],'partial PUT must keep the stored key')
+            # Rename conflicts need a second row to collide with.
+            status,second=self.request('POST','/api/vpses',self.payload(name='ecs',host='116.62.189.89'),cookie,csrf)
+            self.assertEqual(status,201,second)
+            try:
+                self.assertEqual(self.request('PUT',f'/api/vpses/{ident}',self.payload(name='ecs'),cookie,csrf)[0],409)
+            finally:
+                self.request('DELETE',f"/api/vpses/{second['id']}",cookie=cookie,csrf=csrf)
+            status,_=self.request('PUT',f'/api/vpses/{ident}',self.payload(),cookie,csrf)
+            self.assertEqual(status,200)
+        finally:
+            self.request('DELETE',f'/api/vpses/{ident}',cookie=cookie,csrf=csrf)
+        self.assertEqual(self.request('GET','/api/vpses',cookie=cookie)[1],{'vpses':[]})
+        self.assertEqual(self.request('DELETE',f'/api/vpses/{ident}',cookie=cookie,csrf=csrf)[0],404)
+
+    def test_03_vps_page_and_test_endpoints(self):
+        cookie,csrf=self.login()
+        status,html,headers=self.request3('GET','/vps')
+        self.assertEqual(status,200)
+        self.assertIn('text/html',headers.get('Content-Type',''))
+        status,body=self.request('POST','/api/vpses/999/test',{},cookie,csrf)
+        self.assertEqual(status,404)
+        status,body=self.request('POST','/api/vpses/test',{'host':'bad host','port':22,'username':'root'},cookie,csrf)
+        self.assertEqual(status,400)
+        # Collector unreachable -> 503, never a hang.
+        status,body=self.request('POST','/api/vpses/test',{'host':'103.38.83.78','port':22,'username':'root','privateKey':self.valid_key},cookie,csrf)
+        self.assertEqual(status,503)
+        self.assertTrue(body['error'])
+
+    def test_04_vps_push_and_test_proxy_via_stub_collector(self):
+        pushed={}
+        class Stub(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self):
+                length=int(self.headers.get('Content-Length','0') or 0)
+                pushed['payload']=json.loads(self.rfile.read(length))
+                body=json.dumps({'ok':True,'count':len(pushed['payload']['vpses'])}).encode()
+                self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers()
+                self.wfile.write(body)
+            def do_POST(self):
+                length=int(self.headers.get('Content-Length','0') or 0)
+                pushed['test']=json.loads(self.rfile.read(length))
+                body=json.dumps({'ok':True,'ms':42,'identity':{'hostname':'vps-hka','os':'Ubuntu 24.04 LTS'}}).encode()
+                self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers()
+                self.wfile.write(body)
+            def log_message(self,*args):pass
+        server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Stub)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        old=self.app.COLLECTOR
+        self.app.COLLECTOR=f'http://127.0.0.1:{server.server_address[1]}'
+        try:
+            cookie,csrf=self.login()
+            status,created=self.request('POST','/api/vpses',self.payload(name='stubvps'),cookie,csrf)
+            self.assertEqual(status,201,created)
+            ident=created['id']
+            self.assertEqual(pushed['payload']['vpses'][0]['name'],'stubvps')
+            self.assertIn('BEGIN OPENSSH',pushed['payload']['vpses'][0]['privateKey'])
+            status,result=self.request('POST',f'/api/vpses/{ident}/test',{},cookie,csrf)
+            self.assertEqual(status,200,result)
+            self.assertTrue(result['ok'])
+            self.assertEqual(result['identity']['hostname'],'vps-hka')
+            self.assertEqual(pushed['test']['id'],ident)
+            self.assertNotIn('privateKey',pushed['test'])  # stored row is keyed by id
+            status,result=self.request('POST','/api/vpses/test',
+                                       {'host':'195.123.241.9','port':37692,'username':'root','privateKey':self.valid_key},
+                                       cookie,csrf)
+            self.assertEqual(status,200,result)
+            self.assertTrue(result['ok'])
+            self.assertEqual(pushed['test']['port'],37692)
+            self.assertIn('BEGIN OPENSSH',pushed['test']['privateKey'])
+            self.assertEqual(self.request('DELETE',f'/api/vpses/{ident}',cookie=cookie,csrf=csrf)[0],200)
+        finally:
+            self.app.COLLECTOR=old
+            server.shutdown();server.server_close()
+
+    def test_06_keygen_drains_body_for_keepalive(self):
+        # Regression: an unread request body poisoned the next request on the
+        # same keep-alive connection ({} was parsed as the HTTP method -> 501).
+        cookie,csrf=self.login()
+        conn=http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        conn.request('POST','/api/vpses/keygen',body=json.dumps({}).encode(),
+                     headers={'Content-Type':'application/json','X-CSRF-Token':csrf,
+                              'Origin':'https://example.test:8443','Cookie':cookie})
+        r1=conn.getresponse();r1.read()
+        conn.request('GET','/api/health')
+        r2=conn.getresponse();r2.read()
+        conn.close()
+        self.assertEqual(r1.status,200)
+        self.assertEqual(r2.status,200,r2.status)
+
+    def test_05_keygen(self):
+        cookie,csrf=self.login()
+        status,pair=self.request('POST','/api/vpses/keygen',{},cookie,csrf)
+        self.assertEqual(status,200,pair)
+        self.assertIn('BEGIN OPENSSH PRIVATE KEY',pair['privateKey'])
+        self.assertTrue(pair['publicKey'].startswith('ssh-ed25519 '))
+        self.assertEqual(self.request('POST','/api/vpses/keygen',{})[0],401)
+
 
 if __name__=='__main__':unittest.main()

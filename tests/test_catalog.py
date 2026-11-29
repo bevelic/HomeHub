@@ -13,16 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import catalog
 
-SEED = json.loads((ROOT/'seed.json').read_text())
+SEED = json.loads((ROOT/'tests/fixtures/catalog-configured.json').read_text())
 OLD = json.loads((ROOT/'tests/fixtures/catalog-v1.0.0.json').read_text())
 
-# Services decommissioned after v1.0.0. The legacy fixture still contains them, so an
-# upgraded database keeps those rows: sync never deletes rows and the owner removes them in
-# the admin UI. Counts below account for those lingering rows.
-#  - website:mtag: Music Tag Web was deleted from the NAS on 2026-10-23.
-#  - app:fnmessagebot: measured on 2026-10-30, FnMessageBot listens on the NAS loopback
-#    interface only (127.0.0.1:18230) and is unreachable from every client device.
-RETIRED_URLS={'https://mtag.homehub.stream:8443/','http://10.0.1.2:18230/'}
+# Legacy rows absent from the current fixture. A sync must keep them until the owner removes them.
+RETIRED_URLS={'https://mtag.example.test:8443/','http://192.0.2.2:18230/'}
 
 
 class CatalogTests(unittest.TestCase):
@@ -55,7 +50,7 @@ class CatalogTests(unittest.TestCase):
             c.execute('INSERT INTO settings VALUES(1,?)',(json.dumps({'title':'My custom title','musicUrl':'','subtitle':'Keep my settings'}),))
             c.execute('INSERT INTO admin VALUES(1,?,?)',('owner','unchanged-test-hash'))
             c.execute('INSERT INTO sessions VALUES(?,?,?)',('session-hash','csrf-value',9999999999))
-            c.execute("UPDATE links SET name='Owner audiobook label',rank=-99 WHERE url='https://books.homehub.stream:8443/'")
+            c.execute("UPDATE links SET name='Owner audiobook label',rank=-99 WHERE url='https://books.example.test:8443/'")
             c.execute("UPDATE categories SET name='Owner media group' WHERE id=1")
 
     def snapshot_auth_settings(self):
@@ -73,7 +68,7 @@ class CatalogTests(unittest.TestCase):
     def test_merge_adds_service_to_existing_category_by_key(self):
         extra = self.overlay([
             {'catalog_key':'website:newthing','category_key':'category:music','name':'新服务',
-             'url':'https://new.homehub.stream:8443/','description':'d','icon':'link',
+             'url':'https://new.example.test:8443/','description':'d','icon':'link',
              'visibility':'public','rank':71,'aliases':'new','launch_mode':'direct'},
         ])
         merged = catalog.merge(SEED, extra)
@@ -87,7 +82,7 @@ class CatalogTests(unittest.TestCase):
     def test_merge_overlay_wins_by_key_and_keeps_bundled_entries(self):
         extra = self.overlay([
             {'catalog_key':'website:music','category_key':'category:music','name':'改名后的音乐',
-             'url':'https://music.homehub.stream:8443/','description':'覆盖','icon':'music',
+             'url':'https://music.example.test:8443/','description':'覆盖','icon':'music',
              'visibility':'public','rank':41,'aliases':'music','launch_mode':'direct'},
         ], categories=[{'id':1,'name':'覆盖分类名','rank':25,'catalog_key':'category:music'}])
         merged = catalog.merge(SEED, extra)
@@ -100,20 +95,20 @@ class CatalogTests(unittest.TestCase):
     def test_merge_new_category_and_url_collision_prefers_overlay(self):
         extra = self.overlay([
             {'catalog_key':'website:custom','category_key':'category:custom','name':'自制',
-             'url':'https://books.homehub.stream:8443/','description':'same url','icon':'link',
+             'url':'https://books.example.test:8443/','description':'same url','icon':'link',
              'visibility':'public','rank':5,'aliases':'','launch_mode':'direct'},
         ], categories=[{'id':9,'name':'自制分类','rank':5,'catalog_key':'category:custom'}])
         merged = catalog.merge(SEED, extra)
         urls = [l['url'] for l in merged['links']]
         self.assertEqual(len(urls), len(set(urls)))
-        kept = next(l for l in merged['links'] if l['url']=='https://books.homehub.stream:8443/')
+        kept = next(l for l in merged['links'] if l['url']=='https://books.example.test:8443/')
         self.assertEqual(kept['catalog_key'], 'website:custom')
         self.assertIn('category:custom', {c['catalog_key'] for c in merged['categories']})
 
     def test_merge_rejects_unknown_category_key(self):
         extra = self.overlay([
             {'catalog_key':'website:orphan','category_key':'category:missing','name':'孤儿',
-             'url':'https://orphan.homehub.stream:8443/','description':'','icon':'link',
+             'url':'https://orphan.example.test:8443/','description':'','icon':'link',
              'visibility':'public','rank':1,'aliases':'','launch_mode':'direct'},
         ])
         with self.assertRaises(ValueError):
@@ -125,7 +120,7 @@ class CatalogTests(unittest.TestCase):
     def test_overlay_alone_without_categories_validates(self):
         document = self.overlay([
             {'catalog_key':'website:only','category_key':'category:files','name':'只有一条',
-             'url':'https://only.homehub.stream:8443/','description':'','icon':'link',
+             'url':'https://only.example.test:8443/','description':'','icon':'link',
              'visibility':'public','rank':1,'aliases':'','launch_mode':'direct'},
         ])
         catalog.validate_seed(document)
@@ -170,12 +165,28 @@ class CatalogTests(unittest.TestCase):
 
     def test_cli_does_not_initialize_or_touch_admin_or_sessions(self):
         self.old_database();before=self.snapshot_auth_settings()
+        (self.app.DATA/'seed.json').write_text(json.dumps(SEED))
         p=subprocess.run([sys.executable,str(ROOT/'app.py'),'sync-catalog','--publish-existing'],env=self.env,capture_output=True,text=True)
         self.assertEqual(p.returncode,0,p.stderr)
         result=json.loads(p.stdout)
         self.assertEqual(result['total'],len(SEED['links'])+len(RETIRED_URLS))
         self.assertEqual(self.snapshot_auth_settings(),before)
         self.assertFalse((self.app.DATA/'initial-admin-password').exists())
+
+    def test_removing_bundled_links_preserves_live_rows_and_tombstones(self):
+        self.old_database()
+        self.sync()
+        with self.app.db() as c:
+            c.execute("DELETE FROM links WHERE catalog_key='website:ddns'")
+            c.execute("UPDATE links SET url='https://owner.example.test/', visibility='private' WHERE catalog_key='website:music'")
+        def snapshot():
+            with self.app.db() as c:
+                return {t: [tuple(row) for row in c.execute(f'SELECT * FROM {t} ORDER BY 1, 2')]
+                        for t in ('links', 'categories', 'catalog_registry', 'sessions', 'admin', 'settings')}
+        before = snapshot()
+        summary = self.sync(seed=json.loads((ROOT/'seed.json').read_text()))
+        self.assertEqual(summary['added'], 0)
+        self.assertEqual(snapshot(), before)
 
     def test_invalid_new_catalog_rolls_back(self):
         self.old_database();self.sync()
@@ -220,11 +231,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_seed_coverage_and_native_launch_modes(self):
         catalog.validate_seed(SEED)
-        self.assertEqual(len(SEED['links']),81)
-        self.assertEqual(sum(1 for x in SEED['links'] if x['visibility']=='public'),81)
-        self.assertEqual(sum(x.get('launch_mode')=='fnos' for x in SEED['links']),8)
-        self.assertEqual([c['name'] for c in SEED['categories']][-1],'Private Track')
-        self.assertIn('website:musicbrainz', {x['catalog_key'] for x in SEED['links']})
+        self.assertTrue(any(x.get('launch_mode')=='fnos' for x in SEED['links']))
         old_urls={x['url'] for x in OLD['links']}
         seed_urls={x['url'] for x in SEED['links']}
         self.assertEqual(old_urls-seed_urls,RETIRED_URLS)

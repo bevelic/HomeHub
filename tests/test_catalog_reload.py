@@ -17,7 +17,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-SEED = json.loads((ROOT / 'seed.json').read_text())
 
 
 def overlay_link(key, name, url, category_key='category:files', rank=5, visibility='public'):
@@ -35,7 +34,7 @@ class CatalogReloadTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix='homehub-reload-')
         os.environ['HOMEHUB_DATA'] = cls.temp.name
-        os.environ['HOMEHUB_ORIGIN'] = 'https://homehub.stream:8443'
+        os.environ['HOMEHUB_ORIGIN'] = 'https://example.test:8443'
         os.environ['HOMEHUB_COOKIE_SECURE'] = 'true'
         spec = importlib.util.spec_from_file_location('homehub_reload_under_test', ROOT / 'app.py')
         cls.app = importlib.util.module_from_spec(spec)
@@ -53,7 +52,7 @@ class CatalogReloadTests(unittest.TestCase):
         cls.temp.cleanup()
 
     def request(self, method, path, data=None, cookie=None, csrf=None, headers=None, raw=False):
-        h = {'Origin': 'https://homehub.stream:8443'}
+        h = {'Origin': 'https://example.test:8443'}
         if cookie:
             h['Cookie'] = cookie
         if csrf:
@@ -63,7 +62,12 @@ class CatalogReloadTests(unittest.TestCase):
         if body is not None and not raw:
             h['Content-Type'] = 'application/json'
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
-        conn.request(method, path, body=body, headers=h)
+        try:
+            conn.request(method, path, body=body, headers=h)
+        except (BrokenPipeError, ConnectionResetError):
+            # Oversized bodies are rejected before the server drains them; the
+            # 413 reply is already buffered on the socket, so keep reading.
+            pass
         response = conn.getresponse()
         payload = response.read()
         status = response.status
@@ -77,7 +81,7 @@ class CatalogReloadTests(unittest.TestCase):
 
     def login(self):
         status, data, headers = self.request('POST', '/api/login',
-                                             {'username': 'astral', 'password': self.password})
+                                             {'username': 'admin', 'password': self.password})
         self.assertEqual(status, 200, data)
         return headers['Set-Cookie'].split(';')[0], data['csrf']
 
@@ -94,21 +98,18 @@ class CatalogReloadTests(unittest.TestCase):
     def names(self, data):
         return {link['name'] for link in data['links']}
 
-    def test_01_overlay_included_in_bootstrap_catalog(self):
+    def test_01_fresh_install_has_empty_navigation(self):
         data = self.catalog()
-        self.assertIn('MusicBrainz', self.names(data))
         # catalog() 是匿名视角：只含公开条目。
-        self.assertEqual(len(data['links']),
-                         sum(1 for x in SEED['links'] if x['visibility'] == 'public'))
+        self.assertEqual(data['links'], [])
         self.assertFalse((Path(self.temp.name) / 'seed.json').exists())
 
     def test_02_file_change_applies_without_restart(self):
-        self.write_overlay(overlay_document([overlay_link('website:hot', '热加载服务', 'https://hot.homehub.stream:8443/')]))
+        self.write_overlay(overlay_document([overlay_link('website:hot', '热加载服务', 'https://hot.example.test:8443/')]))
         data = self.catalog()
         self.assertIn('热加载服务', self.names(data))
         self.assertEqual(len(data['links']),
-                         sum(1 for x in SEED['links'] if x['visibility'] == 'public') + 1)
-        self.assertIn('MusicBrainz', self.names(data))
+                         1)
         cookie, _ = self.login()
         status, catalog, _ = self.request('GET', '/api/catalog', cookie=cookie)
         self.assertEqual(status, 200)
@@ -119,7 +120,7 @@ class CatalogReloadTests(unittest.TestCase):
 
     def test_03_invalid_overlay_is_rejected_and_previous_catalog_stays(self):
         self.write_overlay(overlay_document([overlay_link('website:orphan', '孤儿服务',
-                                                          'https://orphan.homehub.stream:8443/',
+                                                          'https://orphan.example.test:8443/',
                                                           category_key='category:missing')]))
         data = self.catalog()
         self.assertNotIn('孤儿服务', self.names(data))
@@ -144,7 +145,7 @@ class CatalogReloadTests(unittest.TestCase):
                                  cookie, csrf)
         self.assertEqual(status, 200)
         # Re-apply the very same overlay: the owner's rename and visibility must win.
-        self.write_overlay(overlay_document([overlay_link('website:hot', '热加载服务', 'https://hot.homehub.stream:8443/')]))
+        self.write_overlay(overlay_document([overlay_link('website:hot', '热加载服务', 'https://hot.example.test:8443/')]))
         status, applied, _ = self.request('POST', '/api/catalog', cookie=cookie, csrf=csrf)
         self.assertEqual(status, 200, applied)
         cookie, _ = self.login()
@@ -155,7 +156,7 @@ class CatalogReloadTests(unittest.TestCase):
         self.assertNotIn('我改的名字', {link['name'] for link in self.request('GET', '/api/data')[1]['links']})
 
     def test_05_upload_endpoint_requires_auth_and_validates(self):
-        document = overlay_document([overlay_link('website:uploaded', '上传的服务', 'https://uploaded.homehub.stream:8443/',
+        document = overlay_document([overlay_link('website:uploaded', '上传的服务', 'https://uploaded.example.test:8443/',
                                                   category_key='category:system', rank=9)])
         body = json.dumps(document).encode()
         self.assertEqual(self.request('POST', '/api/catalog/seed', body, raw=True)[0], 401)
@@ -182,7 +183,6 @@ class CatalogReloadTests(unittest.TestCase):
         names = self.names(self.catalog())
         # Removing the overlay stops syncing it; services already in the portal stay.
         self.assertIn('上传的服务', names)
-        self.assertIn('MusicBrainz', names)
         status, authenticated, _ = self.request('GET', '/api/data', cookie=cookie)
         self.assertEqual(status, 200)
         self.assertIn('我改的名字', {link['name'] for link in authenticated['links']})
@@ -195,7 +195,7 @@ class CatalogReloadTests(unittest.TestCase):
                                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(first.returncode, 0, first.stderr)
         (Path(folder.name) / 'seed.json').write_text(json.dumps(overlay_document([
-            overlay_link('website:cli', 'CLI 服务', 'https://cli.homehub.stream:8443/', category_key='category:apps')])))
+            overlay_link('website:cli', 'CLI 服务', 'https://cli.example.test:8443/', category_key='category:apps')])))
         second = subprocess.run([sys.executable, str(ROOT / 'app.py'), 'sync-catalog'],
                                 cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -204,7 +204,7 @@ class CatalogReloadTests(unittest.TestCase):
         with sqlite3.connect(Path(folder.name) / 'homehub.db') as c:
             keys = {row[0] for row in c.execute('SELECT catalog_key FROM links')}
         self.assertIn('website:cli', keys)
-        self.assertIn('website:musicbrainz', keys)
+        self.assertEqual(keys, {'website:cli'})
 
 
 if __name__ == '__main__':

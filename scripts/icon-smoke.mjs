@@ -112,6 +112,13 @@ async function main() {
   const fixture = fs.mkdtempSync(path.join(tempRoot, "homehub-icon-smoke-"));
   const dataDir = path.join(fixture, "data");
   fs.mkdirSync(dataDir, { mode: 0o700 });
+  const links = [
+    ["website:emby", "Emby", "https://emby.example.test/"],
+    ["app:jellyfin", "Jellyfin", "https://jellyfin.example.test/"],
+  ].map(([catalog_key, name, url]) => ({
+    catalog_key, name, url, category_key: "category:media", visibility: "public",
+  }));
+  fs.writeFileSync(path.join(dataDir, "seed.json"), JSON.stringify({ categories: [], links }));
   const password = randomBytes(24).toString("base64url");
   fs.writeFileSync(
     path.join(dataDir, "initial-admin-password"),
@@ -262,13 +269,13 @@ async function main() {
       );
     }
     await navigate("/admin");
-    await input('[name="username"]', "astral");
+    await input('[name="username"]', "admin");
     await input('[name="password"]', password);
     await click('.login-panel button[type="submit"]');
     await page.wait("!!document.querySelector('.admin-panel .admin-row')");
     // Obtain a separate fixture-only API session for assertions; never production credentials.
     const login = await request("/api/login", "POST", {
-      username: "astral",
+      username: "admin",
       password,
     });
     cookie = login.response.headers.get("set-cookie").split(";")[0];

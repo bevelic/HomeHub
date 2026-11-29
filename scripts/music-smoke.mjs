@@ -213,7 +213,7 @@ async function main() {
       return { response, value };
     }
     const login = await request("/api/login", "POST", {
-      username: "astral",
+      username: "admin",
       password,
     });
     cookie = login.response.headers.get("set-cookie").split(";")[0];
@@ -435,6 +435,7 @@ async function main() {
     );
 
     await normal.navigate("/admin", "!!document.querySelector('.login-panel')");
+    await normal.input('input[name="username"]', "admin");
     await normal.input('input[name="password"]', password);
     await normal.click('.login-panel button[type="submit"]');
     await normal.page.wait("!!document.querySelector('.admin-panel')");
@@ -588,7 +589,7 @@ async function main() {
       catalog_key: "website:overlay-fixture",
       category_key: "category:apps",
       name: "热加载验收",
-      url: "https://overlay.homehub.stream:8443/",
+      url: "https://overlay.example.test:8443/",
       description: "catalog overlay fixture",
       icon: "link",
       visibility: "public",

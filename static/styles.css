@@ -2268,3 +2268,271 @@ dialog::backdrop {
     padding: 8px 11px;
   }
 }
+
+/* ===== 星港 · VPS 舰队 ===== */
+.ship-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 14px;
+  margin-bottom: 18px;
+}
+.ship-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: linear-gradient(145deg, #28283eaa, #1b1d32a6);
+  padding: 14px 15px 11px;
+  min-width: 0;
+  text-align: left;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.2s, transform 0.15s;
+}
+.ship-card:hover {
+  border-color: #c4afdf65;
+  transform: translateY(-1px);
+}
+.ship-card.selected,
+.ship-card.selected:hover {
+  border-color: var(--gold);
+}
+.ship-card:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+.ship-empty {
+  grid-column: 1 / -1;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius);
+  padding: 34px 22px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+}
+.ship-empty h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.ship-empty p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  max-width: 460px;
+  line-height: 1.7;
+}
+.ship-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ship-head strong {
+  font-size: 14.5px;
+  letter-spacing: -0.2px;
+}
+.ship-role {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+  text-align: right;
+}
+.ship-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: #9a95b8;
+}
+.ship-dot.ok {
+  background: #74bdaa;
+  box-shadow: 0 0 6px #74bdaa66;
+}
+.ship-dot.bad {
+  background: #cc88a7;
+  box-shadow: 0 0 6px #cc88a766;
+}
+.ship-os {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ship-stats {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.ship-stat {
+  display: flex;
+  flex-direction: column;
+  min-width: 52px;
+}
+.ship-stat small {
+  font-size: 9.5px;
+  color: var(--muted);
+  letter-spacing: 0.4px;
+}
+.ship-stat b {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ship-spark {
+  height: 36px;
+  min-height: 36px;
+  display: flex;
+  align-items: flex-end;
+}
+.ship-spark .sparkline {
+  width: 100%;
+  height: 100%;
+}
+.fleet-detail:empty {
+  display: none;
+}
+.fleet-detail-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.fleet-detail-head h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.fleet-detail-head h2 small {
+  margin-left: 10px;
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 400;
+}
+/* 管理后台 · VPS 监控 */
+.vps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.vps-row {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: linear-gradient(145deg, #28283eaa, #1b1d32a6);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.vps-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.vps-row-head h3 {
+  margin: 0;
+  font-size: 15px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.vps-error {
+  font-size: 10.5px;
+  color: #cc88a7;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vps-status {
+  font-size: 11px;
+  color: var(--muted);
+  flex: none;
+}
+.vps-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.vps-host {
+  font-size: 11.5px;
+  background: #12131f;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 3px 9px;
+  overflow-wrap: anywhere;
+}
+.vps-interval,
+.vps-note {
+  font-size: 11px;
+  color: var(--muted);
+}
+.vps-fingerprint {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-family: ui-monospace, "SF Mono", monospace;
+  overflow-wrap: anywhere;
+}
+.vps-actions {
+  margin: 0;
+}
+.vps-test-result {
+  margin: 0;
+  font-size: 12px;
+  min-height: 1em;
+  overflow-wrap: anywhere;
+}
+.vps-test-result.ok {
+  color: #9ed4c2;
+}
+.vps-test-result.bad {
+  color: #e5a7c0;
+}
+.vps-pubkey {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #12131f;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.vps-pubkey[hidden] {
+  display: none;
+}
+.vps-pubkey-code {
+  font-family: ui-monospace, "SF Mono", monospace;
+  font-size: 10.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+@media (max-width: 760px) {
+  .orbit-vitals {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .span-7,
+  .span-5 {
+    grid-column: span 12;
+  }
+}
+@media (max-width: 650px) {
+  .ship-grid {
+    grid-template-columns: 1fr;
+  }
+  .orbit-vitals {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
