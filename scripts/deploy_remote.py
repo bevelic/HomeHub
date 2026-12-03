@@ -75,8 +75,8 @@ def lock():
         yield
 
 
-def current_image():
-    image = run('docker', 'inspect', '--format', '{{.Image}}', 'homehub', capture=True)
+def current_image(container='homehub'):
+    image = run('docker', 'inspect', '--format', '{{.Image}}', container, capture=True)
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
         raise ValueError('Invalid live image ID')
     # Retain code even when the original mutable 1.0.0 tag is overwritten elsewhere.
@@ -103,6 +103,11 @@ def backup():
     os.chmod(safe(ROOT / 'backups'), 0o700)
     image, retained = current_image()
     metadata = {'image_id': image, 'image': retained, 'source_files': []}
+    if collector_declared() and run('docker', 'ps', '-a', '--filter',
+            'name=^/homehub-collector$', '--format', '{{.Names}}', capture=True) == 'homehub-collector':
+        collector_id, collector_tag = current_image('homehub-collector')
+        if collector_id != image:
+            metadata['collector'] = {'image_id': collector_id, 'image': collector_tag}
     for p in source_files():
         rel = p.relative_to(ROOT)
         out = safe(dest / 'source' / rel)
@@ -133,11 +138,17 @@ def backup():
     return name, metadata
 
 
+def collector_declared():
+    compose_file = safe(ROOT / 'compose.yaml')
+    return compose_file.is_file() and re.search(r'(?m)^  collector:[ \t]*$', compose_file.read_text()) is not None
+
+
 def compose(image):
     env = dict(os.environ, HOMEHUB_IMAGE=image)
     # Explicit project directory/file prevents accidentally acting on another stack.
     run('docker', 'compose', '--project-directory', str(ROOT), '-f', str(ROOT / 'compose.yaml'),
-        'up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'homehub', 'collector', env=env)
+        'up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'homehub',
+        *(['collector'] if collector_declared() else []), env=env)
 
 
 def health(public_url, expected_version=None):
@@ -190,26 +201,37 @@ def restore(name, public_url):
         raise ValueError('Invalid backup basename')
     dest = safe(ROOT / 'backups' / name)
     meta = json.loads(safe(dest / 'runtime.json').read_text())
-    image = meta['image']
-    if not re.fullmatch(r'homehub-portal:retained-[0-9a-f]{16}', image): raise ValueError('Invalid retained image')
-    actual = run('docker', 'image', 'inspect', '--format', '{{.Id}}', image, capture=True)
-    if actual != meta['image_id']: raise ValueError('Retained image mismatch')
+    image = retained_image(meta)
+    collector = retained_image(meta['collector']) if 'collector' in meta else None
     for name in meta['source_files']:
         if not runtime(name): raise ValueError('Invalid source path in backup')
         content = safe(dest / 'source' / name).read_bytes()
-        if name == 'compose.yaml': content = pin_compose(content, image)
+        if name == 'compose.yaml': content = pin_compose(content, image, collector)
         atomic(ROOT / name, content, public=True)
     remove_collector()
     compose(image)
     health(public_url)
+    if collector_declared(): collector_health()
     print('Code/image rollback healthy; database and media were NOT restored', flush=True)
 
 
-def pin_compose(content, image):
+def retained_image(meta):
+    image = meta['image']
+    if not re.fullmatch(r'homehub-portal:retained-[0-9a-f]{16}', image): raise ValueError('Invalid retained image')
+    actual = run('docker', 'image', 'inspect', '--format', '{{.Id}}', image, capture=True)
+    if actual != meta['image_id']: raise ValueError('Retained image mismatch')
+    return image
+
+
+def pin_compose(content, image, collector=None):
     text = content.decode()
     text, count = re.subn(r'(?m)^    image:.*$', '    image: ${HOMEHUB_IMAGE:-' + image + '}', text)
-    # Older single-service backups stay rollback-able; deploy() asserts the new count.
     if count < 1: raise ValueError('Expected at least one service image declaration')
+    if collector is not None:
+        # Use a literal image for the collector so the portal's override cannot replace it.
+        text, count = re.subn(r'(?m)^(  collector:[^\n]*\n(?:    [^\n]*\n)*?)    image:[^\n]*$',
+                              lambda m: m[1] + '    image: ' + collector, text)
+        if count != 1: raise ValueError('Expected one collector image for split rollback')
     return text.encode()
 
 

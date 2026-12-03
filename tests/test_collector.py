@@ -236,6 +236,22 @@ class ProberTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_paused_targets_keep_history_but_skip_round_and_summary(self):
+        self.prober.set_targets([
+            {'key': 'paused', 'name': 'Paused', 'url': 'https://paused.example/'},
+            {'key': 'active', 'name': 'Active', 'url': 'https://active.example/'},
+        ])
+        with collector.connect(self.store.path) as c:
+            c.execute("INSERT INTO probes (key, ts, ok, ms, code) VALUES ('paused', 1, 1, 25, 200)")
+        self.store.path.with_name('paused-probes.json').write_text(json.dumps({'keys': ['paused']}))
+        with patch.object(self.prober, 'probe_once', return_value={'ok': True, 'ms': 10, 'code': 200}) as probe:
+            self.prober.probe_round()
+        self.assertEqual(len(probe.call_args_list), 1)
+        self.assertEqual(probe.call_args.args[0], 'https://active.example/')
+        self.assertEqual({x['key'] for x in self.store.probe_summary(0)}, {'active'})
+        with collector.connect(self.store.path) as c:
+            self.assertEqual(c.execute("SELECT ts FROM probes WHERE key='paused'").fetchall(), [(1,)])
+
     def test_targets_validation_and_dedupe(self):
         count = self.prober.set_targets([
             {'key': 'k1', 'name': 'Ok', 'url': 'http://10.0.1.2:4533/'},

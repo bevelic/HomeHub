@@ -174,6 +174,33 @@ class RemoteTransactionTests(unittest.TestCase):
             self.assertEqual((root / 'app.py').read_text(), 'original 1.0.0 code')
             self.assertIn(image, (root / 'compose.yaml').read_text())
 
+    def test_split_rollback_pins_previous_images_and_checks_collector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            name = '20260101T010101Z-12345678'
+            dest = root / 'backups' / name
+            (dest / 'source').mkdir(parents=True)
+            portal = 'homehub-portal:retained-' + 'a' * 16
+            collector = 'homehub-portal:retained-' + 'b' * 16
+            meta = {'image': portal, 'image_id': 'sha256:' + 'a' * 64,
+                    'collector': {'image': collector, 'image_id': 'sha256:' + 'b' * 64},
+                    'source_files': ['compose.yaml']}
+            (dest / 'runtime.json').write_text(json.dumps(meta))
+            (dest / 'source/compose.yaml').write_text(
+                'services:\n  homehub:\n    image: portal\n'
+                '  collector:\n    # separate live patch\n    image: collector\n')
+            def run(*args, **kwargs):
+                if args[:3] == ('docker', 'image', 'inspect'):
+                    return 'sha256:' + (args[-1][-1] * 64)
+            with patch.object(remote, 'ROOT', root), patch.object(remote, 'run', side_effect=run), \
+                    patch.object(remote, 'remove_collector'), patch.object(remote, 'health'), \
+                    patch.object(remote, 'collector_health') as health_check:
+                remote.restore(name, 'https://example.com')
+            compose = (root / 'compose.yaml').read_text()
+            self.assertIn('    image: ${HOMEHUB_IMAGE:-' + portal + '}', compose)
+            self.assertIn('    image: ' + collector, compose)
+            health_check.assert_called_once_with()
+
     def test_failure_rolls_back_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / 'homehub'; root.mkdir()

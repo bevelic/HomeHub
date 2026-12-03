@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -522,6 +523,20 @@ def connect(path=None):
         connection.close()
 
 
+def paused_probe_keys(db_path):
+    """Local pause policy survives target reconciliation; no synthetic results."""
+    path = Path(db_path).with_name('paused-probes.json')
+    try:
+        value = json.loads(path.read_text())
+    except FileNotFoundError:
+        return set()
+    keys = value.get('keys') if isinstance(value, dict) else None
+    if (not isinstance(keys, list) or len(keys) > MAX_TARGETS
+            or any(not isinstance(key, str) or not 1 <= len(key) <= 64 for key in keys)):
+        raise ValueError('Invalid probe pause policy')
+    return set(keys)
+
+
 class Store:
     def __init__(self, path):
         self.path = path
@@ -665,7 +680,10 @@ class Store:
             latest = {one[0]: one for one in c.execute(
                 'SELECT key,ts,ok,ms,code FROM probes WHERE ts IN (SELECT MAX(ts) FROM probes GROUP BY key)')}
         result = []
+        paused = paused_probe_keys(self.path)
         for key, name, url in targets:
+            if key in paused:
+                continue  # Paused targets are outside active availability statistics.
             stat = stats.get(key)
             host = urllib.parse.urlsplit(url).netloc or url
             entry = {'key': key, 'name': name, 'host': host,
@@ -756,6 +774,63 @@ def append_series(system, sample):
 
 # ---- Probes ----------------------------------------------------------------------
 
+def connect_public_probe(host, port, deadline):
+    """Connect before sending GET; retry only failed public TCP/TLS handshakes.
+
+    Resolve once and cap distinct addresses. Private/local destinations retain
+    the existing transport. No HTTP request is replayed by this helper.
+    """
+    addresses = []
+    seen = set()
+    for item in socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM):
+        family, socktype, protocol, _, address = item
+        if not ipaddress.ip_address(address[0].split('%')[0]).is_global:
+            return None
+        identity = (family, address)
+        if identity not in seen:
+            seen.add(identity)
+            addresses.append((family, socktype, protocol, address))
+    addresses = addresses[:4]
+    context = ssl.create_default_context()
+    for index, (family, socktype, protocol, address) in enumerate(addresses):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('Probe connection budget exhausted')
+        # Reserve time for later addresses if a peer silently drops packets.
+        attempt_deadline = time.monotonic() + remaining / (len(addresses) - index)
+        raw = tls = None
+        handed_off = False
+        try:
+            raw = socket.socket(family, socktype, protocol)
+            raw.settimeout(max(0.001, attempt_deadline - time.monotonic()))
+            raw.connect(address)
+            remaining = attempt_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Probe handshake budget exhausted')
+            raw.settimeout(remaining)
+            tls = context.wrap_socket(raw, server_hostname=host)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Probe connection budget exhausted')
+            tls.settimeout(remaining)
+            connection = http.client.HTTPSConnection(host, port=port, timeout=remaining, context=context)
+            connection.sock = tls
+            handed_off = True
+            return connection
+        except ssl.SSLCertVerificationError:
+            raise
+        except OSError:
+            if index == len(addresses) - 1:
+                raise
+        finally:
+            if not handed_off:
+                if tls is not None:
+                    tls.close()
+                if raw is not None:
+                    raw.close()
+    raise OSError('No public probe addresses')
+
+
 class Prober:
     def __init__(self, store):
         self.store = store
@@ -802,10 +877,14 @@ class Prober:
             path = (parts.path or '/') + (f'?{parts.query}' if parts.query else '')
             headers = {'Host': parts.netloc} if via else {}
             if prefix == 'https':
-                context = ssl.create_default_context()
-                context.check_hostname = False
-                context.verify_mode = ssl.CERT_NONE
-                connection = http.client.HTTPSConnection(target_host, port=target_port, timeout=PROBE_TIMEOUT, context=context)
+                connection = None
+                if not via and not PRIVATE_HOST.match(host):
+                    connection = connect_public_probe(target_host, target_port, started + PROBE_TIMEOUT)
+                if connection is None:
+                    context = ssl.create_default_context()
+                    context.check_hostname = False
+                    context.verify_mode = ssl.CERT_NONE
+                    connection = http.client.HTTPSConnection(target_host, port=target_port, timeout=PROBE_TIMEOUT, context=context)
             else:
                 connection = http.client.HTTPConnection(target_host, port=target_port, timeout=PROBE_TIMEOUT)
             try:
@@ -835,7 +914,8 @@ class Prober:
     def probe_round(self):
         """Probe every target with a small worker pool so one round stays well
         under PROBE_INTERVAL even when many endpoints are slow or timing out."""
-        targets = self.list_targets()
+        paused = paused_probe_keys(self.store.path)
+        targets = [row for row in self.list_targets() if row[0] not in paused]
         now = int(time.time())
         queue = list(targets)
         lock = threading.Lock()

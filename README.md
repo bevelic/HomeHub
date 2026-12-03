@@ -1,6 +1,6 @@
 # Homehub · 无界
 
-[![CI](https://github.com/astralwaveorg/HomeHub/actions/workflows/ci.yml/badge.svg)](https://github.com/astralwaveorg/HomeHub/actions/workflows/ci.yml)
+[![CI](https://github.com/bevelic/HomeHub/actions/workflows/ci.yml/badge.svg)](https://github.com/bevelic/HomeHub/actions/workflows/ci.yml)
 
 个人艺术门户与服务导航。原生 HTML/CSS/JavaScript + Python 标准库 HTTP 服务 + SQLite；
 **无前端构建工具、无外部字体/CDN、无运行时第三方包**——一个 `python` 就能跑起来。
@@ -49,7 +49,7 @@
 ### 方式一：Docker Compose（推荐）
 
 ```sh
-git clone https://github.com/astralwaveorg/HomeHub.git
+git clone https://github.com/bevelic/HomeHub.git
 cd HomeHub
 cp .env.example .env        # 适用本机 HTTP 预览
 (umask 077; python3 -c 'import secrets; print("HOMEHUB_COLLECTOR_TOKEN="+secrets.token_hex(32))' >> .env)
